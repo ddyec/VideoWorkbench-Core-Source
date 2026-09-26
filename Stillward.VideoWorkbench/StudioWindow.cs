@@ -1,0 +1,1799 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using WinRT.Interop;
+using Windows.Graphics;
+using Windows.Foundation;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using Windows.UI;
+
+namespace Stillward.VideoWorkbench;
+
+public sealed class StudioWindow : Window
+{
+	private readonly MediaEngine engine = new MediaEngine();
+
+	private readonly NavigationView navigation = new NavigationView
+	{
+		IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
+		IsSettingsVisible = true,
+		OpenPaneLength = 220.0,
+		PaneDisplayMode = NavigationViewPaneDisplayMode.Auto,
+		CompactModeThresholdWidth = 640.0,
+		ExpandedModeThresholdWidth = 800.0
+	};
+
+	private readonly Grid root = new Grid();
+
+	private readonly StackPanel page = new StackPanel
+	{
+		Spacing = 20.0,
+		Padding = new Thickness(32.0, 24.0, 32.0, 32.0),
+		MaxWidth = 1320.0,
+		HorizontalAlignment = HorizontalAlignment.Stretch
+	};
+
+	private readonly ScrollViewer pageScrollViewer;
+
+	private readonly StackPanel commandArea = new StackPanel
+	{
+		Spacing = 12.0,
+		Padding = new Thickness(32.0, 16.0, 32.0, 20.0)
+	};
+
+	private readonly StackPanel settings = new StackPanel
+	{
+		Spacing = 16.0
+	};
+
+	private readonly StackPanel files = new StackPanel
+	{
+		Spacing = 8.0
+	};
+
+	private readonly TextBlock heading = Text("导出音轨", 28.0, semibold: true);
+
+	private readonly TextBlock description = Text("");
+
+	private readonly TextBlock fileCount = Text("尚未添加素材", 12.0);
+
+	private readonly TextBlock outputLabel = Text("选择保存位置");
+
+	private readonly TextBlock note = Text("", 13.0);
+
+	private readonly TextBlock progressText = Text("");
+
+	private readonly ProgressBar progress = new ProgressBar
+	{
+		Minimum = 0.0,
+		Maximum = 100.0
+	};
+
+	private readonly InfoBar result = new InfoBar
+	{
+		IsOpen = false,
+		IsClosable = true
+	};
+
+	private readonly Button start = new Button
+	{
+		Content = "开始处理",
+		MinWidth = 132.0,
+		IsEnabled = false
+	};
+
+	private readonly Button cancel = new Button
+	{
+		Content = "取消任务",
+		Visibility = Visibility.Collapsed
+	};
+
+	private readonly Button secondaryButton = new Button
+	{
+		Content = "添加替换音轨",
+		Visibility = Visibility.Collapsed
+	};
+
+	private readonly Button outputButton = new Button
+	{
+		HorizontalAlignment = HorizontalAlignment.Stretch,
+		HorizontalContentAlignment = HorizontalAlignment.Left
+	};
+
+	private readonly StackPanel editable = new StackPanel
+	{
+		Spacing = 20.0
+	};
+
+	private readonly Dictionary<string, Func<object>> values = new Dictionary<string, Func<object>>();
+
+	private readonly List<string> inputs = new List<string>();
+
+	private readonly StackPanel progressPanel = new StackPanel
+	{
+		Spacing = 12.0,
+		Visibility = Visibility.Collapsed
+	};
+
+	private readonly Grid previewArea = new Grid
+	{
+		HorizontalAlignment = HorizontalAlignment.Stretch,
+		MinHeight = 200.0
+	};
+
+	private readonly TextBlock previewHint = new TextBlock
+	{
+		Text = "选择视频后，画面会在这里按原始比例预览。",
+		FontSize = 13.0,
+		TextWrapping = TextWrapping.Wrap,
+		HorizontalAlignment = HorizontalAlignment.Center,
+		VerticalAlignment = VerticalAlignment.Center,
+		Opacity = 0.75,
+		TextAlignment = TextAlignment.Center,
+		Margin = new Thickness(12.0)
+	};
+
+	private readonly StackPanel videoPreviewSection = new StackPanel { Spacing = 10.0 };
+
+	private readonly Grid previewViewport = new Grid
+	{
+		Width = 640.0,
+		Height = 360.0,
+		HorizontalAlignment = HorizontalAlignment.Center,
+		VerticalAlignment = VerticalAlignment.Center,
+		Background = new SolidColorBrush(Color.FromArgb(255, 8, 8, 8))
+	};
+
+	private readonly TextBlock previewPlaceholder = new TextBlock
+	{
+		Text = "暂无预览\n选择视频后显示画面",
+		FontSize = 16.0,
+		FontWeight = FontWeights.SemiBold,
+		TextWrapping = TextWrapping.Wrap,
+		HorizontalAlignment = HorizontalAlignment.Center,
+		VerticalAlignment = VerticalAlignment.Center,
+		TextAlignment = TextAlignment.Center,
+		Opacity = 0.82,
+		IsHitTestVisible = false
+	};
+
+	private readonly MediaPlayerElement videoPreview = new MediaPlayerElement
+	{
+		AreTransportControlsEnabled = true,
+		AutoPlay = false,
+		Stretch = Stretch.Uniform,
+		HorizontalAlignment = HorizontalAlignment.Stretch,
+		VerticalAlignment = VerticalAlignment.Stretch
+	};
+
+	private Slider previewSeek = new Slider { Minimum = 0.0, Maximum = 1.0, IsEnabled = false };
+	private TextBlock previewClock = Text("00:00 / 00:00", 12.0);
+	private Canvas trimRangeCanvas = new Canvas { Height = 46.0, MinWidth = 80.0 };
+	private Border trimTrack = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(70, 120, 120, 120)) };
+	private Border trimSelection = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
+	private Microsoft.UI.Xaml.Shapes.Ellipse trimStartThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
+	private Microsoft.UI.Xaml.Shapes.Ellipse trimEndThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
+	private TextBlock trimRangeLabel = Text("选中区间：00:00 – 00:10", 13.0, semibold: true);
+	private TextBox? trimStartBox;
+	private TextBox? trimEndBox;
+	private MediaPlayer? previewPlayer;
+	private DispatcherTimer? previewTimer;
+	private long previewGeneration;
+	private double previewAspectRatio = 16.0 / 9.0;
+	private double mediaDurationSeconds;
+	private double trimStartSeconds;
+	private double trimEndSeconds = 10.0;
+	private bool updatingTrimControls;
+	private bool draggingTrimStart;
+	private uint? trimPointerId;
+	private bool trimRangeEventsAttached;
+	private bool previewSeekEventAttached;
+	private AudioWaveformView? sourceWaveformView;
+	private AudioWaveformView? secondaryWaveformView;
+	private AudioWaveformView? outputWaveformView;
+	private CancellationTokenSource? waveformCancellation;
+	private Task<WaveformData>? sourceWaveformTask;
+	private WaveformData? sourceWaveform;
+	private WaveformData? secondaryWaveform;
+	private WaveformData? outputWaveform;
+
+	private string operation = "extract";
+
+	private string output = "";
+
+	private string secondary = "";
+
+	private bool running;
+
+	private static readonly (string Id, string Label, string Glyph, string Description, string Note)[] Operations = new(string, string, string, string, string)[7]
+	{
+		("extract", "导出音轨", "\ue8d6", "从视频中分离声音，保存为常用音频格式。", "转换音频格式时会重新编码音频，不会改动原始文件。"),
+		("replace", "更换音轨", "\ue8ee", "保留视频画面，替换为另一条音轨。", "画面不重新编码；输出时长取视频和新音轨中较短的一方。"),
+		("denoise", "音频净化", "\ue720", "使用本地 AI 减少背景噪声，让语音更清晰。", "RNNoise 适合语音录音。建议先选均衡；强力模式可能削弱音乐和环境声。"),
+		("trim", "截取片段", "\ue8c6", "设置开始和结束时间，导出一个新片段。", "时间使用秒数或 HH:MM:SS；精确截取会重新编码视频。"),
+		("merge", "视频合并", "\ue8f1", "按照素材顺序，将多个视频合并为一个。", "素材会按比例缩放并补边。每个源视频都需要带音轨。"),
+		("text", "添加文字", "\ue8d2", "为指定时间区间添加固定位置的文字。", "坐标从画面左上角开始；中文使用微软雅黑并添加深色描边。"),
+		("erase", "区域处理", "\ue7a7", "对指定矩形区域进行模糊或黑色遮盖。", "仅处理固定区域，不会恢复原本被遮挡的画面内容。")
+	};
+
+	public StudioWindow()
+	{
+		base.Title = "Stillward VideoWorkbench";
+		base.SystemBackdrop = new MicaBackdrop();
+		base.AppWindow.Resize(new SizeInt32(1240, 900));
+		base.AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "App.ico"));
+		previewArea.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		previewArea.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		previewArea.Children.Add(previewHint);
+		Grid.SetRow(previewViewport, 1);
+		previewViewport.Children.Add(videoPreview);
+		previewViewport.Children.Add(previewPlaceholder);
+		previewArea.Children.Add(previewViewport);
+		previewArea.SizeChanged += (_, _) => UpdatePreviewViewportSize();
+		root.SizeChanged += (_, _) => UpdatePreviewViewportSize();
+		root.RowDefinitions.Add(new RowDefinition
+		{
+			Height = GridLength.Auto
+		});
+		root.RowDefinitions.Add(new RowDefinition
+		{
+			Height = new GridLength(1.0, GridUnitType.Star)
+		});
+		root.ActualThemeChanged += delegate
+		{
+			UpdateCaptionTheme();
+		};
+		root.Loaded += delegate
+		{
+			UpdateCaptionTheme();
+		};
+		Grid titleBar = new Grid
+		{
+			Height = 40.0,
+			Padding = new Thickness(16.0, 0.0, 150.0, 0.0)
+		};
+		StackPanel identity = new StackPanel
+		{
+			Orientation = Orientation.Horizontal,
+			Spacing = 10.0,
+			VerticalAlignment = VerticalAlignment.Center
+		};
+		identity.Children.Add(new Image
+		{
+			Source = new BitmapImage(new Uri(Path.Combine(AppContext.BaseDirectory, "Assets", "App.png"))),
+			Width = 22.0,
+			Height = 22.0
+		});
+		identity.Children.Add(Text("Stillward VideoWorkbench", 12.0));
+		titleBar.Children.Add(identity);
+		root.Children.Add(titleBar);
+		base.ExtendsContentIntoTitleBar = true;
+		SetTitleBar(titleBar);
+		Grid.SetRow(navigation, 1);
+		root.Children.Add(navigation);
+		base.Content = root;
+		navigation.PaneHeader = new TextBlock
+		{
+			Text = "媒体工作台",
+			FontSize = 12.0,
+			Opacity = 0.65,
+			Margin = new Thickness(16.0, 12.0, 0.0, 12.0)
+		};
+		(string, string, string, string, string)[] operations = Operations;
+		for (int num = 0; num < operations.Length; num++)
+		{
+			(string, string, string, string, string) op = operations[num];
+			navigation.MenuItems.Add(new NavigationViewItem
+			{
+				Content = op.Item2,
+				Tag = op.Item1,
+				Icon = new FontIcon
+				{
+					Glyph = op.Item3
+				}
+			});
+		}
+		pageScrollViewer = new ScrollViewer
+		{
+			Content = page,
+			HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+			VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+		};
+		Grid contentGrid = new Grid
+		{
+			RowDefinitions =
+			{
+				new RowDefinition
+				{
+					Height = new GridLength(1.0, GridUnitType.Star)
+				},
+				new RowDefinition
+				{
+					Height = GridLength.Auto
+				}
+			},
+			Children = { (UIElement)pageScrollViewer }
+		};
+		StackPanel commands = new StackPanel
+		{
+			Orientation = Orientation.Horizontal,
+			Spacing = 12.0
+		};
+		commands.Children.Add(start);
+		commands.Children.Add(cancel);
+		commandArea.Children.Add(commands);
+		commandArea.Children.Add(progressPanel);
+		commandArea.Children.Add(result);
+		Grid.SetRow(commandArea, 1);
+		contentGrid.Children.Add(commandArea);
+		navigation.Content = contentGrid;
+		navigation.SelectionChanged += delegate(NavigationView _, NavigationViewSelectionChangedEventArgs e)
+		{
+			if (e.IsSettingsSelected)
+			{
+				RenderPreferences();
+			}
+			else if (e.SelectedItem is NavigationViewItem navigationViewItem)
+			{
+				operation = (string)navigationViewItem.Tag;
+				RenderOperation();
+			}
+		};
+		start.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+		start.Click += async delegate
+		{
+			await Run();
+		};
+		cancel.Click += delegate
+		{
+			engine.Cancel();
+			cancel.IsEnabled = false;
+			cancel.Content = "正在取消…";
+		};
+		secondaryButton.Click += async delegate
+		{
+			await PickInput(audio: true);
+		};
+		outputButton.Content = outputLabel;
+		outputButton.Click += async delegate
+		{
+			await PickOutput();
+		};
+		engine.Progress += delegate(JobProgress p)
+		{
+			base.DispatcherQueue.TryEnqueue(delegate
+			{
+				progress.Value = p.Percent;
+				progressText.Text = $"{p.Title} · {p.Percent}%\n{p.Detail}";
+			});
+		};
+		base.Closed += delegate
+		{
+			engine.Cancel();
+			StopVideoPreview();
+			CancelWaveformLoad();
+		};
+		navigation.SelectedItem = navigation.MenuItems[0];
+	}
+
+	private static TextBlock Text(string text, double size = 14.0, bool semibold = false)
+	{
+		return new TextBlock
+		{
+			Text = text,
+			FontSize = size,
+			FontWeight = (semibold ? FontWeights.SemiBold : FontWeights.Normal),
+			TextWrapping = TextWrapping.Wrap,
+			VerticalAlignment = VerticalAlignment.Center
+		};
+	}
+
+	private void UpdateCaptionTheme()
+	{
+		AppWindowTitleBar titleBar = base.AppWindow.TitleBar;
+		bool light = root.ActualTheme == ElementTheme.Light;
+		Color foreground = (light ? Colors.Black : Colors.White);
+		titleBar.ButtonBackgroundColor = Colors.Transparent;
+		titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
+		titleBar.ButtonForegroundColor = foreground;
+		titleBar.ButtonInactiveForegroundColor = (light ? Colors.DimGray : Colors.LightGray);
+		titleBar.ButtonHoverForegroundColor = foreground;
+		titleBar.ButtonHoverBackgroundColor = (light ? Color.FromArgb(byte.MaxValue, 229, 229, 229) : Color.FromArgb(byte.MaxValue, 58, 58, 58));
+		titleBar.ButtonPressedForegroundColor = (light ? Color.FromArgb(byte.MaxValue, 96, 96, 96) : Color.FromArgb(byte.MaxValue, 208, 208, 208));
+		titleBar.ButtonPressedBackgroundColor = (light ? Color.FromArgb(byte.MaxValue, 217, 217, 217) : Color.FromArgb(byte.MaxValue, 50, 50, 50));
+	}
+
+	private static Border Card(UIElement child)
+	{
+		return new Border
+		{
+			Child = child,
+			Padding = new Thickness(24.0),
+			CornerRadius = new CornerRadius(8.0),
+			BorderThickness = new Thickness(1.0),
+			Style = CardStyle()
+		};
+	}
+
+	private static Style CardStyle()
+	{
+		return (Style)Application.Current.Resources["StudioCardStyle"];
+	}
+
+	private Button Action(string label, Action action)
+	{
+		Button button = new Button();
+		button.Content = label;
+		button.Click += delegate
+		{
+			action();
+		};
+		return button;
+	}
+
+	private void RenderOperation()
+	{
+		StopVideoPreview();
+		CancelWaveformLoad();
+		trimStartBox = null;
+		trimEndBox = null;
+		mediaDurationSeconds = 0.0;
+		trimStartSeconds = 0.0;
+		trimEndSeconds = 10.0;
+		DetachReusableControls();
+		commandArea.Visibility = Visibility.Visible;
+		(string, string, string, string, string) op = Operations.First(((string Id, string Label, string Glyph, string Description, string Note) x) => x.Id == operation);
+		page.Children.Clear();
+		editable.Children.Clear();
+		settings.Children.Clear();
+		videoPreviewSection.Children.Clear();
+		values.Clear();
+		inputs.Clear();
+		secondary = (output = "");
+		result.IsOpen = false;
+		heading.Text = op.Item2;
+		description.Text = op.Item4;
+		description.Opacity = 0.7;
+		StackPanel header = new StackPanel
+		{
+			Spacing = 8.0
+		};
+		header.Children.Add(heading);
+		header.Children.Add(description);
+		page.Children.Add(header);
+		StackPanel source = new StackPanel
+		{
+			Spacing = 16.0
+		};
+		StackPanel sourceHead = new StackPanel
+		{
+			Spacing = 4.0
+		};
+		sourceHead.Children.Add(Text("素材", 18.0, semibold: true));
+		sourceHead.Children.Add(fileCount);
+		source.Children.Add(sourceHead);
+		StackPanel commands = new StackPanel
+		{
+			Orientation = Orientation.Horizontal,
+			Spacing = 8.0
+		};
+		Button add = new Button
+		{
+			Content = ((operation == "merge") ? "＋ 添加视频" : "＋ 选择媒体文件")
+		};
+		add.Click += async delegate
+		{
+			await PickInput(audio: false);
+		};
+		commands.Children.Add(add);
+		commands.Children.Add(secondaryButton);
+		secondaryButton.Visibility = ((!(operation == "replace")) ? Visibility.Collapsed : Visibility.Visible);
+		source.Children.Add(commands);
+		source.Children.Add(files);
+		editable.Children.Add(Card(source));
+		if (UsesVideoPreview())
+		{
+			AddSharedVideoPreview();
+			if (operation == "trim") AddTrimPreview();
+			editable.Children.Add(Card(videoPreviewSection));
+		}
+		settings.Children.Add(Text("处理设置", 18.0, semibold: true));
+		switch (operation)
+		{
+		case "extract":
+			Choice("format", "音频格式", new(string, string)[4]
+			{
+				("m4a", "M4A · 通用高质量"),
+				("mp3", "MP3 · 广泛兼容"),
+				("wav", "WAV · 无损未压缩"),
+				("flac", "FLAC · 无损压缩")
+			});
+			AddAudioWaveforms();
+			break;
+		case "replace":
+			settings.Children.Add(Text("新音轨将编码为 AAC 192 kbps，视频画面直接复制。"));
+			AddAudioWaveforms();
+			break;
+		case "denoise":
+			settings.Children.Add(Text("RNNoise · AI 语音降噪", 14.0, semibold: true));
+			Choice("preset", "降噪模式", new(string, string)[3]
+			{
+				("gentle", "轻柔 · 保留更多原声"),
+				("balanced", "均衡 · 推荐"),
+				("strong", "强力 · 优先抑制噪声")
+			}, 1);
+			Choice("denoiseFormat", "输出类型", new(string, string)[3]
+			{
+				("mp4", "MP4 · 净化音轨并保留视频"),
+				("m4a", "M4A · 仅净化音频"),
+				("wav", "WAV · 未压缩音频")
+			});
+			AddAudioWaveforms();
+			break;
+		case "trim":
+			Times("10");
+			break;
+		case "merge":
+			Choice("size", "输出画布", new(string, string)[4]
+			{
+				("1920x1080", "1920 × 1080 · 横屏"),
+				("1280x720", "1280 × 720 · 横屏"),
+				("1080x1920", "1080 × 1920 · 竖屏"),
+				("720x1280", "720 × 1280 · 竖屏")
+			});
+			break;
+		case "text":
+			Input("text", "文字内容", "示例文字");
+			Times("5");
+			Numbers(new(string, string, int)[3]
+			{
+				("x", "X 坐标", 50),
+				("y", "Y 坐标", 50),
+				("fontSize", "字号", 42)
+			});
+			break;
+		case "erase":
+			Choice("mode", "处理方式", new(string, string)[2]
+			{
+				("blur", "区域模糊"),
+				("cover", "黑色遮盖")
+			});
+			Times("5");
+			Numbers(new(string, string, int)[2]
+			{
+				("x", "X 坐标", 20),
+				("y", "Y 坐标", 20)
+			});
+			Numbers(new(string, string, int)[2]
+			{
+				("width", "区域宽度", 240),
+				("height", "区域高度", 80)
+			});
+			break;
+		}
+		note.Text = op.Item5;
+		note.Opacity = 0.7;
+		settings.Children.Add(note);
+		editable.Children.Add(Card(settings));
+		StackPanel save = new StackPanel
+		{
+			Spacing = 12.0
+		};
+		save.Children.Add(Text("输出文件", 18.0, semibold: true));
+		save.Children.Add(outputButton);
+		editable.Children.Add(Card(save));
+		page.Children.Add(editable);
+		progressPanel.Children.Clear();
+		progressPanel.Children.Add(progressText);
+		progressPanel.Children.Add(progress);
+		progressPanel.Visibility = Visibility.Collapsed;
+		RenderFiles();
+		UpdateStart();
+		ResetPageScrollPosition();
+	}
+
+	private void ResetPageScrollPosition()
+	{
+		base.DispatcherQueue.TryEnqueue(() => pageScrollViewer.ChangeView(null, 0.0, null, true));
+	}
+
+	private void DetachReusableControls()
+	{
+		FrameworkElement[] elements = new FrameworkElement[10] { heading, description, fileCount, files, secondaryButton, settings, note, outputButton, videoPreviewSection, editable };
+		foreach (FrameworkElement element in elements)
+		{
+			if (element.Parent is Panel parent) parent.Children.Remove(element);
+			else if (element.Parent is Border border) border.Child = null;
+		}
+	}
+
+	internal async Task RunNavigationCheckAsync(string? samplePath)
+	{
+		// Exercise the same SelectionChanged path as repeated tool clicks on the UI thread.
+		await Task.Delay(500);
+		for (int pass = 0; pass < 3; pass++)
+		{
+			foreach (object item in navigation.MenuItems)
+			{
+				try { navigation.SelectedItem = item; }
+				catch (Exception ex) { throw new InvalidOperationException($"Navigation pass {pass + 1}, tool {((NavigationViewItem)item).Tag}", ex); }
+				if (((NavigationViewItem)item).Tag is "trim" && samplePath != null)
+				{
+					inputs.Add(samplePath);
+					RenderFiles();
+					await Task.Delay(250);
+				}
+				await Task.Delay(150);
+			}
+			try { navigation.SelectedItem = navigation.SettingsItem; }
+			catch (Exception ex) { throw new InvalidOperationException($"Navigation pass {pass + 1}, Settings", ex); }
+			await Task.Delay(150);
+		}
+	}
+
+	private void Choice(string key, string label, (string Value, string Label)[] choices, int selected = 0, bool numeric = false)
+	{
+		ComboBox box = new ComboBox
+		{
+			Header = label,
+			HorizontalAlignment = HorizontalAlignment.Stretch,
+			SelectedIndex = selected
+		};
+		(string, string)[] array = choices;
+		for (int i = 0; i < array.Length; i++)
+		{
+			(string, string) choice = array[i];
+			box.Items.Add(choice.Item2);
+		}
+		box.SelectedIndex = selected;
+		values[key] = () => (!numeric) ? choices[box.SelectedIndex].Value : ((object)int.Parse(choices[box.SelectedIndex].Value));
+		box.SelectionChanged += delegate
+		{
+			string text = key;
+			bool flag = ((text == "format" || text == "denoiseFormat") ? true : false);
+			if (flag && output.Length > 0)
+			{
+				output = "";
+				UpdateStart();
+			}
+		};
+		settings.Children.Add(box);
+	}
+
+	private void Input(string key, string label, string initial, Panel? parent = null)
+	{
+		TextBox box = new TextBox
+		{
+			Header = label,
+			Text = initial,
+			HorizontalAlignment = HorizontalAlignment.Stretch
+		};
+		values[key] = () => box.Text;
+		if (key == "start")
+		{
+			trimStartBox = box;
+			box.TextChanged += delegate { OnTrimInputChanged(isStart: true); };
+		}
+		else if (key == "end")
+		{
+			trimEndBox = box;
+			box.TextChanged += delegate { OnTrimInputChanged(isStart: false); };
+		}
+		(parent ?? settings).Children.Add(box);
+	}
+
+	private Grid Columns(int count)
+	{
+		Grid grid = new Grid
+		{
+			ColumnSpacing = 12.0,
+			RowSpacing = 12.0,
+			HorizontalAlignment = HorizontalAlignment.Stretch
+		};
+		grid.SizeChanged += (_, _) => ArrangeResponsiveColumns(grid, count);
+		ArrangeResponsiveColumns(grid, count);
+		settings.Children.Add(grid);
+		return grid;
+	}
+
+	private static void ArrangeResponsiveColumns(Grid grid, int requestedColumns)
+	{
+		int columns = requestedColumns > 1 && grid.ActualWidth < 680.0 ? 1 : requestedColumns;
+		int rows = Math.Max(1, (grid.Children.Count + columns - 1) / columns);
+		grid.ColumnDefinitions.Clear();
+		grid.RowDefinitions.Clear();
+		for (int column = 0; column < columns; column++)
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition
+			{
+				Width = new GridLength(1.0, GridUnitType.Star)
+			});
+		}
+		for (int row = 0; row < rows; row++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		for (int child = 0; child < grid.Children.Count; child++)
+		{
+			Grid.SetRow((FrameworkElement)grid.Children[child], child / columns);
+			Grid.SetColumn((FrameworkElement)grid.Children[child], child % columns);
+		}
+	}
+
+	private void Times(string end)
+	{
+		Grid row = Columns(2);
+		Input("start", "开始时间", "0", row);
+		Input("end", "结束时间", end, row);
+		Grid.SetColumn((FrameworkElement)row.Children[1], 1);
+	}
+
+	private void AddSharedVideoPreview()
+	{
+		videoPreviewSection.Children.Add(Text("视频预览", 16.0, semibold: true));
+		videoPreviewSection.Children.Add(previewArea);
+		UpdatePreviewViewportSize();
+	}
+
+	private void AddAudioWaveforms()
+	{
+		if (sourceWaveformView == null)
+		{
+			sourceWaveformView = new AudioWaveformView("素材音频");
+			secondaryWaveformView = new AudioWaveformView("替换音轨");
+			outputWaveformView = new AudioWaveformView("降噪后");
+		}
+
+		if (operation == "replace")
+		{
+			sourceWaveformView.Title = "原视频音轨";
+			sourceWaveformView.SetMessage("选择带声音的视频后显示采样波形");
+			secondaryWaveformView!.Title = "替换音轨";
+			secondaryWaveformView.SetMessage("添加替换音轨后显示采样波形");
+			settings.Children.Add(sourceWaveformView);
+			settings.Children.Add(secondaryWaveformView);
+		}
+		else if (operation == "denoise")
+		{
+			sourceWaveformView.Title = "降噪前";
+			sourceWaveformView.SetMessage("选择含音频的素材后提取波形");
+			outputWaveformView!.Title = "降噪后";
+			outputWaveformView.SetMessage("处理完成后显示输出波形");
+			settings.Children.Add(sourceWaveformView);
+			settings.Children.Add(outputWaveformView);
+			settings.Children.Add(Text("两条波形使用相同的时间与振幅刻度。波形只展示采样电平，不能单独判断听感或音质。", 12.0));
+		}
+		else
+		{
+			sourceWaveformView.Title = "素材音频";
+			sourceWaveformView.SetMessage("选择含音频的素材后提取波形");
+			settings.Children.Add(sourceWaveformView);
+		}
+	}
+
+	private void UpdatePreviewViewportSize()
+	{
+		double availableWidth = previewArea.ActualWidth;
+		if (!double.IsFinite(availableWidth) || availableWidth < 64.0) availableWidth = 900.0;
+		double windowHeight = root.ActualHeight;
+		if (!double.IsFinite(windowHeight) || windowHeight < 240.0) windowHeight = 900.0;
+		double ratio = double.IsFinite(previewAspectRatio) && previewAspectRatio > 0.1 && previewAspectRatio < 5.0
+			? previewAspectRatio
+			: 16.0 / 9.0;
+		availableWidth = Math.Min(1080.0, availableWidth);
+		double heightCap = Math.Clamp(windowHeight * 0.45, 260.0, 460.0);
+		double height = Math.Min(heightCap, availableWidth / ratio);
+		double width = height * ratio;
+		previewViewport.Width = Math.Max(1.0, width);
+		previewViewport.Height = Math.Max(1.0, height);
+	}
+
+	private void AddTrimPreview()
+	{
+		// These controls belong to one page render. Reusing their disconnected WinUI
+		// peers across several tool switches can throw 0x800F1000.
+		previewSeek = new Slider { Minimum = 0.0, Maximum = 1.0, IsEnabled = false };
+		previewClock = Text("00:00 / 00:00", 12.0);
+		trimRangeCanvas = new Canvas { Height = 46.0, MinWidth = 80.0 };
+		trimTrack = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(70, 120, 120, 120)) };
+		trimSelection = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
+		trimStartThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
+		trimEndThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
+		trimRangeLabel = Text("选中区间：00:00 – 00:10", 13.0, semibold: true);
+		previewSeekEventAttached = false;
+		trimRangeEventsAttached = false;
+		Grid seekRow = new Grid { ColumnSpacing = 8.0, VerticalAlignment = VerticalAlignment.Center };
+		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+		previewSeek.HorizontalAlignment = HorizontalAlignment.Stretch;
+		if (!previewSeekEventAttached)
+		{
+			previewSeek.ValueChanged += (_, e) =>
+			{
+				if (!updatingTrimControls && previewPlayer != null && mediaDurationSeconds > 0.0)
+				{
+					previewPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(Math.Clamp(e.NewValue, 0.0, mediaDurationSeconds));
+					UpdatePreviewClock(e.NewValue);
+				}
+			};
+			previewSeekEventAttached = true;
+		}
+		seekRow.Children.Add(previewSeek);
+		Grid.SetColumn(previewClock, 1);
+		seekRow.Children.Add(previewClock);
+		videoPreviewSection.Children.Add(seekRow);
+		trimRangeCanvas.Children.Clear();
+		trimRangeCanvas.Children.Add(trimTrack);
+		trimRangeCanvas.Children.Add(trimSelection);
+		trimRangeCanvas.Children.Add(trimStartThumb);
+		trimRangeCanvas.Children.Add(trimEndThumb);
+		if (!trimRangeEventsAttached)
+		{
+			trimRangeCanvas.SizeChanged += (_, _) => UpdateTrimRangeVisual();
+			trimRangeCanvas.PointerPressed += (_, e) =>
+			{
+				if (mediaDurationSeconds <= 0.0) return;
+				Point p = e.GetCurrentPoint(trimRangeCanvas).Position;
+				double startX = trimStartSeconds / mediaDurationSeconds * Math.Max(1.0, trimRangeCanvas.ActualWidth - 18.0) + 9.0;
+				double endX = trimEndSeconds / mediaDurationSeconds * Math.Max(1.0, trimRangeCanvas.ActualWidth - 18.0) + 9.0;
+				draggingTrimStart = Math.Abs(p.X - startX) <= Math.Abs(p.X - endX);
+				trimPointerId = e.Pointer.PointerId;
+				trimRangeCanvas.CapturePointer(e.Pointer);
+				UpdateTrimAtX(p.X);
+				e.Handled = true;
+			};
+			trimRangeCanvas.PointerMoved += (_, e) =>
+			{
+				if (trimPointerId == e.Pointer.PointerId)
+				{
+					UpdateTrimAtX(e.GetCurrentPoint(trimRangeCanvas).Position.X);
+					e.Handled = true;
+				}
+			};
+			trimRangeCanvas.PointerReleased += (_, e) => ReleaseTrimPointer(e.Pointer.PointerId);
+			trimRangeCanvas.PointerCanceled += (_, e) => ReleaseTrimPointer(e.Pointer.PointerId);
+			trimRangeCanvas.PointerCaptureLost += (_, _) => trimPointerId = null;
+			trimRangeEventsAttached = true;
+		}
+		videoPreviewSection.Children.Add(trimRangeCanvas);
+		trimRangeCanvas.IsHitTestVisible = false;
+		videoPreviewSection.Children.Add(trimRangeLabel);
+		UpdateTrimRangeVisual();
+	}
+
+	private void ReleaseTrimPointer(uint pointerId)
+	{
+		if (trimPointerId == pointerId)
+		{
+			trimRangeCanvas.ReleasePointerCaptures();
+			trimPointerId = null;
+		}
+	}
+
+	private void UpdateTrimAtX(double x)
+	{
+		double duration = mediaDurationSeconds;
+		if (duration <= 0.0) return;
+		double ratio = Math.Clamp((x - 9.0) / Math.Max(1.0, trimRangeCanvas.ActualWidth - 18.0), 0.0, 1.0);
+		double value = ratio * duration;
+		double gap = Math.Min(0.05, duration);
+		if (draggingTrimStart) trimStartSeconds = Math.Min(value, Math.Max(0.0, trimEndSeconds - gap));
+		else trimEndSeconds = Math.Max(value, Math.Min(duration, trimStartSeconds + gap));
+		SyncTrimBoxes();
+		UpdateTrimRangeVisual();
+		SeekPreview(draggingTrimStart ? trimStartSeconds : trimEndSeconds);
+	}
+
+	private void OnTrimInputChanged(bool isStart)
+	{
+		if (updatingTrimControls || mediaDurationSeconds <= 0.0) return;
+		TextBox? box = isStart ? trimStartBox : trimEndBox;
+		if (box == null || !double.TryParse(box.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double raw))
+		{
+			try { raw = ParseSeconds(box?.Text ?? ""); } catch { return; }
+		}
+		double value = Math.Clamp(raw, 0.0, mediaDurationSeconds);
+		double gap = Math.Min(0.05, mediaDurationSeconds);
+		if (isStart) trimStartSeconds = Math.Min(value, Math.Max(0.0, trimEndSeconds - gap));
+		else trimEndSeconds = Math.Max(value, Math.Min(mediaDurationSeconds, trimStartSeconds + gap));
+		SyncTrimBoxes();
+		UpdateTrimRangeVisual();
+	}
+
+	private void SyncTrimBoxes()
+	{
+		updatingTrimControls = true;
+		if (trimStartBox != null) trimStartBox.Text = trimStartSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+		if (trimEndBox != null) trimEndBox.Text = trimEndSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+		updatingTrimControls = false;
+		UpdateTrimRangeLabel();
+	}
+
+	private void UpdateTrimRangeLabel() => trimRangeLabel.Text = $"选中区间：{FormatTime(trimStartSeconds)} – {FormatTime(trimEndSeconds)}   ·   时长 {FormatTime(Math.Max(0.0, trimEndSeconds - trimStartSeconds))}";
+
+	private void UpdateTrimRangeVisual()
+	{
+		double width = trimRangeCanvas.ActualWidth;
+		if (width <= 18.0) return;
+		Canvas.SetLeft(trimTrack, 9.0);
+		Canvas.SetTop(trimTrack, 20.0);
+		trimTrack.Width = width - 18.0;
+		trimSelection.Height = 6.0;
+		Canvas.SetTop(trimSelection, 20.0);
+		double startX = (mediaDurationSeconds > 0.0 ? trimStartSeconds / mediaDurationSeconds : 0.0) * (width - 18.0);
+		double endX = (mediaDurationSeconds > 0.0 ? trimEndSeconds / mediaDurationSeconds : 1.0) * (width - 18.0);
+		Canvas.SetLeft(trimSelection, 9.0 + startX);
+		trimSelection.Width = Math.Max(0.0, endX - startX);
+		Canvas.SetLeft(trimStartThumb, startX);
+		Canvas.SetTop(trimStartThumb, 9.0);
+		Canvas.SetLeft(trimEndThumb, endX);
+		Canvas.SetTop(trimEndThumb, 9.0);
+		UpdateTrimRangeLabel();
+	}
+
+	private async Task LoadVideoPreviewAsync(string path)
+	{
+		StopVideoPreview();
+		previewHint.Text = "正在加载视频预览…";
+		previewPlaceholder.Text = "正在载入视频画面…";
+		long generation = previewGeneration;
+		MediaPlayer player = new MediaPlayer { AutoPlay = false };
+		previewPlayer = player;
+		try
+		{
+			videoPreview.SetMediaPlayer(player);
+			player.MediaOpened += (_, _) =>
+			{
+				base.DispatcherQueue.TryEnqueue(() =>
+				{
+					if (generation != previewGeneration || previewPlayer != player) return;
+					try
+					{
+						mediaDurationSeconds = Math.Max(0.0, player.PlaybackSession.NaturalDuration.TotalSeconds);
+						uint videoWidth = player.PlaybackSession.NaturalVideoWidth;
+						uint videoHeight = player.PlaybackSession.NaturalVideoHeight;
+						if (videoWidth > 0 && videoHeight > 0)
+						{
+							previewAspectRatio = (double)videoWidth / videoHeight;
+							UpdatePreviewViewportSize();
+						}
+						previewHint.Visibility = Visibility.Collapsed;
+						previewPlaceholder.Visibility = Visibility.Collapsed;
+
+						if (operation != "trim" || mediaDurationSeconds <= 0.0) return;
+						trimStartSeconds = 0.0;
+						trimEndSeconds = mediaDurationSeconds;
+						trimRangeCanvas.IsHitTestVisible = true;
+						updatingTrimControls = true;
+						previewSeek.Maximum = mediaDurationSeconds;
+						previewSeek.Value = 0.0;
+						previewSeek.IsEnabled = true;
+						if (trimStartBox != null) trimStartBox.Text = "0";
+						if (trimEndBox != null) trimEndBox.Text = mediaDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+						updatingTrimControls = false;
+						UpdatePreviewClock(0.0);
+						UpdateTrimRangeVisual();
+						previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+						previewTimer.Tick += (_, _) =>
+						{
+							if (generation != previewGeneration || previewPlayer != player || mediaDurationSeconds <= 0.0) return;
+							double position = player.PlaybackSession.Position.TotalSeconds;
+							if (player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && position < trimStartSeconds)
+							{
+								player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
+								position = trimStartSeconds;
+							}
+							if (position >= trimEndSeconds && player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing)
+							{
+								player.Pause();
+								player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
+								position = trimStartSeconds;
+							}
+							updatingTrimControls = true;
+							previewSeek.Value = Math.Clamp(position, 0.0, mediaDurationSeconds);
+							updatingTrimControls = false;
+							UpdatePreviewClock(position);
+						};
+						previewTimer.Start();
+					}
+					catch (Exception ex)
+					{
+						if (operation == "trim") Error("无法读取预览信息：" + ex.Message);
+					}
+				});
+			};
+			player.MediaFailed += (_, _) =>
+			{
+				base.DispatcherQueue.TryEnqueue(() =>
+				{
+					if (generation != previewGeneration || previewPlayer != player) return;
+					previewHint.Text = "无法载入该视频的预览画面。";
+					previewHint.Visibility = Visibility.Visible;
+					previewPlaceholder.Text = "无法载入视频画面";
+					previewPlaceholder.Visibility = Visibility.Visible;
+				});
+			};
+
+			StorageFile file = await StorageFile.GetFileFromPathAsync(path);
+			if (generation != previewGeneration || previewPlayer != player) return;
+			player.Source = MediaSource.CreateFromStorageFile(file);
+		}
+		catch (Exception ex)
+		{
+			if (generation == previewGeneration && previewPlayer == player)
+			{
+				Error("无法载入视频预览：" + ex.Message);
+				StopVideoPreview();
+				previewHint.Text = "无法显示预览，请选择其他视频文件。";
+				previewPlaceholder.Text = "无法显示预览";
+			}
+		}
+	}
+
+	private void SeekPreview(double seconds)
+	{
+		if (previewPlayer == null || mediaDurationSeconds <= 0.0) return;
+		double position = Math.Clamp(seconds, 0.0, mediaDurationSeconds);
+		previewPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(position);
+		updatingTrimControls = true;
+		previewSeek.Value = position;
+		updatingTrimControls = false;
+		UpdatePreviewClock(position);
+	}
+
+	private void UpdatePreviewClock(double position) => previewClock.Text = $"{FormatTime(position)} / {FormatTime(mediaDurationSeconds)}";
+	private static string FormatTime(double seconds)
+	{
+		if (!double.IsFinite(seconds) || seconds < 0.0) seconds = 0.0;
+		TimeSpan t = TimeSpan.FromSeconds(seconds);
+		return t.TotalHours >= 1.0 ? $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
+	}
+
+	private static double ParseSeconds(string value)
+	{
+		if (value.Contains(':'))
+		{
+			if (!TimeSpan.TryParse(value, CultureInfo.InvariantCulture, out TimeSpan time) || time < TimeSpan.Zero)
+				throw new ArgumentException("时间格式无效。");
+			return time.TotalSeconds;
+		}
+		return double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+	}
+
+	private void StopVideoPreview()
+	{
+		previewGeneration++;
+		previewTimer?.Stop();
+		previewTimer = null;
+		mediaDurationSeconds = 0.0;
+		try { trimRangeCanvas.ReleasePointerCaptures(); } catch { }
+		trimPointerId = null;
+		if (previewPlayer != null)
+		{
+			MediaPlayer retiring = previewPlayer;
+			previewPlayer = null;
+			try { videoPreview.SetMediaPlayer(null); } catch { }
+			try { retiring.Pause(); } catch { }
+			try { retiring.Source = null; } catch { }
+			try { retiring.Dispose(); } catch { }
+		}
+		previewAspectRatio = 16.0 / 9.0;
+		UpdatePreviewViewportSize();
+		previewHint.Text = "选择视频后，画面会在这里按原始比例预览。";
+		previewHint.Visibility = Visibility.Visible;
+		previewPlaceholder.Text = "暂无预览\n选择视频后显示画面";
+		previewPlaceholder.Visibility = Visibility.Visible;
+		previewSeek.IsEnabled = false;
+		trimRangeCanvas.IsHitTestVisible = false;
+		previewSeek.Maximum = 1.0;
+		updatingTrimControls = true;
+		previewSeek.Value = 0.0;
+		updatingTrimControls = false;
+		previewClock.Text = "00:00 / 00:00";
+	}
+
+	private void Numbers((string Key, string Label, int Value)[] fields)
+	{
+		Grid row = Columns(fields.Length);
+		for (int i = 0; i < fields.Length; i++)
+		{
+			(string Key, string Label, int Value) f = fields[i];
+			NumberBox numberBox = new NumberBox();
+			numberBox.Header = f.Label;
+			numberBox.Value = f.Value;
+			NumberBox numberBox2 = numberBox;
+			string item = f.Key;
+			bool flag = ((item == "width" || item == "height") ? true : false);
+			numberBox2.Minimum = (flag ? 2 : ((f.Key == "fontSize") ? 1 : 0));
+			numberBox.Maximum = 16384.0;
+			numberBox.SmallChange = 1.0;
+			numberBox.SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact;
+			numberBox.HorizontalAlignment = HorizontalAlignment.Stretch;
+			NumberBox n = numberBox;
+			values[f.Key] = delegate
+			{
+				if (!double.IsFinite(n.Value))
+				{
+					throw new ArgumentException("请填写" + f.Label + "。");
+				}
+				return checked((int)n.Value);
+			};
+			Grid.SetColumn(n, i);
+			row.Children.Add(n);
+		}
+	}
+
+	private async Task PickInput(bool audio)
+	{
+		_ = 1;
+		try
+		{
+			FileOpenPicker picker = new FileOpenPicker();
+			InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+			string[] array = ((!audio) ? new string[13]
+			{
+				".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mp3", ".m4a", ".wav",
+				".flac", ".aac", ".ogg"
+			} : new string[6] { ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg" });
+			foreach (string ext in array)
+			{
+				picker.FileTypeFilter.Add(ext);
+			}
+			if (operation == "merge" && !audio)
+			{
+				foreach (StorageFile file in await picker.PickMultipleFilesAsync())
+				{
+					inputs.Add(file.Path);
+				}
+			}
+			else
+			{
+				StorageFile file2 = await picker.PickSingleFileAsync();
+				if ((object)file2 == null)
+				{
+					return;
+				}
+				if (audio)
+				{
+					secondary = file2.Path;
+				}
+				else
+				{
+					inputs.Clear();
+					inputs.Add(file2.Path);
+				}
+			}
+			RenderFiles();
+			UpdateStart();
+		}
+		catch (Exception ex)
+		{
+			Error(ex.Message);
+		}
+	}
+
+	private void RenderFiles()
+	{
+		files.Children.Clear();
+		fileCount.Text = ((inputs.Count == 0) ? "尚未添加素材" : $"已添加 {inputs.Count} 个素材");
+		if (inputs.Count == 0)
+		{
+			StackPanel empty = new StackPanel
+			{
+				Spacing = 8.0,
+				Padding = new Thickness(12.0, 20.0, 12.0, 20.0),
+				HorizontalAlignment = HorizontalAlignment.Center
+			};
+			empty.Children.Add(new FontIcon
+			{
+				Glyph = "\ue714",
+				FontSize = 32.0,
+				Opacity = 0.5
+			});
+			empty.Children.Add(Text((operation == "merge") ? "添加两个或更多视频以开始合并" : "选择本机文件，开始处理"));
+			files.Children.Add(empty);
+		}
+		for (int i = 0; i < inputs.Count; i++)
+		{
+			int index = i;
+			Grid row = new Grid
+			{
+				ColumnSpacing = 12.0
+			};
+			row.ColumnDefinitions.Add(new ColumnDefinition
+			{
+				Width = new GridLength(1.0, GridUnitType.Star)
+			});
+			row.ColumnDefinitions.Add(new ColumnDefinition
+			{
+				Width = GridLength.Auto
+			});
+			TextBlock name = Text($"{i + 1}.  {Path.GetFileName(inputs[i])}");
+			ToolTipService.SetToolTip(name, inputs[i]);
+			row.Children.Add(name);
+			StackPanel buttons = new StackPanel
+			{
+				Orientation = Orientation.Horizontal,
+				Spacing = 4.0
+			};
+			if (operation == "merge")
+			{
+				Button up = Action("上移", delegate
+				{
+					List<string> list = inputs;
+					int index2 = index - 1;
+					List<string> list2 = inputs;
+					int index3 = index;
+					string value = inputs[index];
+					string value2 = inputs[index - 1];
+					list[index2] = value;
+					list2[index3] = value2;
+					RenderFiles();
+				});
+				up.IsEnabled = i > 0;
+				buttons.Children.Add(up);
+			}
+			buttons.Children.Add(Action("移除", delegate
+			{
+				inputs.RemoveAt(index);
+				RenderFiles();
+				UpdateStart();
+			}));
+			Grid.SetColumn(buttons, 1);
+			row.Children.Add(buttons);
+			files.Children.Add(row);
+		}
+		if (secondary.Length > 0)
+		{
+			files.Children.Add(Text("替换音轨：" + Path.GetFileName(secondary)));
+		}
+		if (UsesVideoPreview())
+		{
+			if (inputs.Count > 0 && !IsAudioPath(inputs[0])) _ = LoadVideoPreviewAsync(inputs[0]);
+			else StopVideoPreview();
+		}
+		RefreshAudioWaveforms();
+	}
+
+	private bool UsesVideoPreview() => operation is "replace" or "trim" or "merge" or "text" or "erase";
+
+	private static bool IsAudioPath(string path) => Path.GetExtension(path).ToLowerInvariant() is ".mp3" or ".m4a" or ".wav" or ".flac" or ".aac" or ".ogg";
+
+	private void CancelWaveformLoad()
+	{
+		CancellationTokenSource? previous = waveformCancellation;
+		waveformCancellation = null;
+		if (previous != null)
+		{
+			try { previous.Cancel(); } catch { }
+			previous.Dispose();
+		}
+		sourceWaveformTask = null;
+		sourceWaveform = null;
+		secondaryWaveform = null;
+		outputWaveform = null;
+	}
+
+	private void RefreshAudioWaveforms()
+	{
+		CancelWaveformLoad();
+		if (operation is not ("extract" or "replace" or "denoise")) return;
+		waveformCancellation = new CancellationTokenSource();
+		CancellationToken token = waveformCancellation.Token;
+		if (sourceWaveformView != null) sourceWaveformView.SetMessage(inputs.Count == 0 ? "选择含音频的素材后提取波形" : "正在读取素材音频…");
+		if (secondaryWaveformView != null) secondaryWaveformView.SetMessage(secondary.Length == 0 ? "添加替换音轨后显示采样波形" : "正在读取替换音轨…");
+		if (outputWaveformView != null) outputWaveformView.SetMessage("处理完成后显示输出波形");
+
+		if (inputs.Count > 0 && sourceWaveformView != null)
+		{
+			string sourcePath = inputs[0];
+			sourceWaveformTask = Task.Run(() => ReadWaveformAsync(sourcePath, token), token);
+			_ = ApplyWaveformAsync(sourceWaveformTask, sourceWaveformView, isSource: true, token);
+		}
+		if (operation == "replace" && secondary.Length > 0 && secondaryWaveformView != null)
+		{
+			string secondaryPath = secondary;
+			_ = ApplyWaveformAsync(Task.Run(() => ReadWaveformAsync(secondaryPath, token), token), secondaryWaveformView, isSource: false, token);
+		}
+	}
+
+	private async Task ApplyWaveformAsync(Task<WaveformData> task, AudioWaveformView view, bool isSource, CancellationToken token)
+	{
+		try
+		{
+			WaveformData data = await task;
+			if (token.IsCancellationRequested || waveformCancellation?.Token != token) return;
+			if (isSource) sourceWaveform = data;
+			else secondaryWaveform = data;
+			UpdateWaveformViews();
+		}
+		catch (OperationCanceledException) { }
+		catch (Exception ex)
+		{
+			if (!token.IsCancellationRequested) view.SetMessage("无法读取音频波形：" + ex.Message);
+		}
+	}
+
+	private void UpdateWaveformViews()
+	{
+		WaveformData?[] data = { sourceWaveform, secondaryWaveform, outputWaveform };
+		double commonDuration = data.Where(x => x != null).Select(x => x!.DurationSeconds).DefaultIfEmpty(0.0).Max();
+		float commonPeak = data.Where(x => x != null).Select(x => x!.Peak).DefaultIfEmpty(0.0f).Max();
+		sourceWaveformView?.SetWaveform(sourceWaveform, commonPeak, commonDuration);
+		secondaryWaveformView?.SetWaveform(secondaryWaveform, commonPeak, commonDuration);
+		outputWaveformView?.SetWaveform(outputWaveform, commonPeak, commonDuration);
+	}
+
+	private async Task RefreshDenoiseOutputWaveformAsync(string outputPath)
+	{
+		CancellationToken token = waveformCancellation?.Token ?? CancellationToken.None;
+		if (outputWaveformView == null || token.IsCancellationRequested) return;
+		outputWaveformView.SetMessage("正在读取降噪后的音频…");
+		try
+		{
+			if (sourceWaveformTask != null)
+			{
+				try { sourceWaveform = await sourceWaveformTask; } catch { }
+			}
+			WaveformData data = await Task.Run(() => ReadWaveformAsync(outputPath, token), token);
+			if (token.IsCancellationRequested || outputWaveformView == null) return;
+			outputWaveform = data;
+			UpdateWaveformViews();
+		}
+		catch (OperationCanceledException) { }
+		catch (Exception ex)
+		{
+			if (!token.IsCancellationRequested) outputWaveformView?.SetMessage("无法读取输出波形：" + ex.Message);
+		}
+	}
+
+	private static async Task<WaveformData> ReadWaveformAsync(string path, CancellationToken token)
+	{
+		string ffmpeg = new[]
+		{
+			Path.Combine(AppContext.BaseDirectory, "tools", "ffmpeg.exe"),
+			Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe")
+		}.FirstOrDefault(File.Exists) ?? (Environment.GetEnvironmentVariable("PATH") ?? "")
+			.Split(Path.PathSeparator)
+			.Select(folder => Path.Combine(folder, "ffmpeg.exe"))
+			.FirstOrDefault(File.Exists) ?? throw new FileNotFoundException("未找到本地 FFmpeg，无法提取音频波形。");
+
+		ProcessStartInfo startInfo = new ProcessStartInfo(ffmpeg)
+		{
+			UseShellExecute = false,
+			CreateNoWindow = true,
+			RedirectStandardOutput = true,
+			RedirectStandardError = true,
+			StandardErrorEncoding = System.Text.Encoding.UTF8
+		};
+		foreach (string argument in new[] { "-hide_banner", "-nostdin", "-loglevel", "error", "-i", path, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "4000", "-f", "s16le", "pipe:1" })
+			startInfo.ArgumentList.Add(argument);
+		using Process process = new Process { StartInfo = startInfo };
+		if (!process.Start()) throw new InvalidOperationException("无法启动本地 FFmpeg 波形读取。");
+		Task<string> errorTask = process.StandardError.ReadToEndAsync(token);
+		using CancellationTokenRegistration registration = token.Register(() =>
+		{
+			try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+		});
+
+		List<float> peaks = new List<float>();
+		byte[] buffer = new byte[65536];
+		long sampleCount = 0;
+		int bucketSamples = 0;
+		int pendingByte = -1;
+		float bucketPeak = 0.0f;
+		Stream outputStream = process.StandardOutput.BaseStream;
+		while (true)
+		{
+			int bytesRead = await outputStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token).ConfigureAwait(false);
+			if (bytesRead == 0) break;
+			for (int index = 0; index < bytesRead; index++)
+			{
+				if (pendingByte < 0)
+				{
+					pendingByte = buffer[index];
+					continue;
+				}
+				short sample = unchecked((short)(pendingByte | (buffer[index] << 8)));
+				pendingByte = -1;
+				bucketPeak = Math.Max(bucketPeak, Math.Abs((float)sample) / 32768.0f);
+				bucketSamples++;
+				sampleCount++;
+				if (bucketSamples >= 512)
+				{
+					peaks.Add(bucketPeak);
+					bucketSamples = 0;
+					bucketPeak = 0.0f;
+				}
+			}
+		}
+		if (bucketSamples > 0) peaks.Add(bucketPeak);
+		await process.WaitForExitAsync(token).ConfigureAwait(false);
+		string error = await errorTask.ConfigureAwait(false);
+		if (process.ExitCode != 0 || sampleCount == 0)
+			throw new InvalidOperationException(string.IsNullOrWhiteSpace(error) ? "素材中没有可读取的音频。" : error.Trim());
+
+		const int maxBins = 1400;
+		if (peaks.Count > maxBins)
+		{
+			List<float> compact = new List<float>(maxBins);
+			for (int bin = 0; bin < maxBins; bin++)
+			{
+				int first = (int)((long)bin * peaks.Count / maxBins);
+				int last = Math.Max(first + 1, (int)((long)(bin + 1) * peaks.Count / maxBins));
+				float peak = 0.0f;
+				for (int sample = first; sample < Math.Min(last, peaks.Count); sample++) peak = Math.Max(peak, peaks[sample]);
+				compact.Add(peak);
+			}
+			peaks = compact;
+		}
+		return new WaveformData(peaks.ToArray(), sampleCount / 4000.0);
+	}
+
+	private string Extension()
+	{
+		if (!(operation == "extract"))
+		{
+			if (!(operation == "denoise"))
+			{
+				return ".mp4";
+			}
+			return "." + values["denoiseFormat"]();
+		}
+		return "." + values["format"]();
+	}
+
+	private async Task PickOutput()
+	{
+		try
+		{
+			FileSavePicker obj = new FileSavePicker
+			{
+				SuggestedFileName = ((inputs.Count > 0) ? Path.GetFileNameWithoutExtension(inputs[0]) : "Stillward") + "-" + operation
+			};
+			InitializeWithWindow.Initialize(obj, WindowNative.GetWindowHandle(this));
+			obj.FileTypeChoices.Add("输出媒体", new List<string> { Extension() });
+			StorageFile file = await obj.PickSaveFileAsync();
+			if ((object)file != null)
+			{
+				output = file.Path;
+			}
+			UpdateStart();
+		}
+		catch (Exception ex)
+		{
+			Error(ex.Message);
+		}
+	}
+
+	private void UpdateStart()
+	{
+		start.IsEnabled = !running && inputs.Count >= ((!(operation == "merge")) ? 1 : 2) && (operation != "replace" || secondary.Length > 0) && output.Length > 0;
+		outputLabel.Text = ((output.Length > 0) ? output : "选择保存位置…");
+	}
+
+	private void Error(string message)
+	{
+		result.Title = "无法开始处理";
+		result.Message = message;
+		result.Severity = InfoBarSeverity.Error;
+		result.ActionButton = null;
+		result.IsOpen = true;
+	}
+
+	private static void SetEditing(DependencyObject parent, bool enabled)
+	{
+		if (parent is Control control)
+		{
+			control.IsEnabled = enabled;
+		}
+		for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+		{
+			SetEditing(VisualTreeHelper.GetChild(parent, i), enabled);
+		}
+	}
+
+	private async Task Run()
+	{
+		try
+		{
+			Dictionary<string, object> options = values.ToDictionary<KeyValuePair<string, Func<object>>, string, object>((KeyValuePair<string, Func<object>> p) => p.Key, (KeyValuePair<string, Func<object>> p) => p.Value());
+			if (options.Remove("size", out var size))
+			{
+				string[] parts = ((string)size).Split('x');
+				options["width"] = int.Parse(parts[0]);
+				options["height"] = int.Parse(parts[1]);
+			}
+			if ((from x in inputs.Append(secondary)
+				where x.Length > 0
+				select x).Any((string x) => Path.GetFullPath(x).Equals(Path.GetFullPath(output), StringComparison.OrdinalIgnoreCase)))
+			{
+				throw new ArgumentException("输出位置不能与输入文件相同，请选择新的文件名。");
+			}
+			if (options.ContainsKey("start"))
+			{
+				double from = Seconds(options["start"]);
+				double to = Seconds(options["end"]);
+				if (operation == "trim" && mediaDurationSeconds > 0.0)
+				{
+					from = Math.Clamp(from, 0.0, mediaDurationSeconds);
+					to = Math.Clamp(to, 0.0, mediaDurationSeconds);
+				}
+				if (!double.IsFinite(from) || !double.IsFinite(to) || from < 0.0 || to <= from)
+				{
+					throw new ArgumentException("结束时间必须大于开始时间，且时间不能为负数。");
+				}
+				options["start"] = from.ToString(CultureInfo.InvariantCulture);
+				options["end"] = to.ToString(CultureInfo.InvariantCulture);
+			}
+			running = true;
+			SetEditing(editable, enabled: false);
+			foreach (NavigationViewItem menuItem in navigation.MenuItems)
+			{
+				menuItem.IsEnabled = false;
+			}
+			((NavigationViewItem)navigation.SettingsItem).IsEnabled = false;
+			cancel.Visibility = Visibility.Visible;
+			cancel.IsEnabled = true;
+			cancel.Content = "取消任务";
+			result.IsOpen = false;
+			progressPanel.Visibility = Visibility.Visible;
+			progress.Value = 0.0;
+			progressText.Text = "准备本地任务…";
+			UpdateStart();
+			JobResult completed = null;
+			engine.Completed += Capture;
+			try
+			{
+				MediaEngine mediaEngine = engine;
+				string text = operation;
+				List<string> list = inputs;
+				List<string> list2 = new List<string>(list.Count);
+				list2.AddRange(list);
+				await mediaEngine.RunAsync(new JobRequest(text, list2, secondary, output, JsonSerializer.SerializeToElement(options)));
+			}
+			finally
+			{
+				engine.Completed -= Capture;
+			}
+			if (operation == "denoise" && completed?.Success == true && !string.IsNullOrWhiteSpace(completed.Output))
+				await RefreshDenoiseOutputWaveformAsync(completed.Output);
+			if ((object)completed != null)
+			{
+				result.Title = completed.Title;
+				result.Message = completed.Detail;
+				result.Severity = (completed.Success ? InfoBarSeverity.Success : InfoBarSeverity.Error);
+				result.ActionButton = (completed.Success ? Action("打开文件位置", delegate
+				{
+					Process.Start(new ProcessStartInfo("explorer.exe")
+					{
+						UseShellExecute = false,
+						ArgumentList = { "/select," + completed.Output }
+					});
+				}) : null);
+				result.IsOpen = true;
+			}
+			void Capture(JobResult r)
+			{
+				completed = r;
+			}
+		}
+		catch (Exception ex)
+		{
+			Error(ex.Message);
+		}
+		finally
+		{
+			running = false;
+			SetEditing(editable, enabled: true);
+			foreach (NavigationViewItem menuItem2 in navigation.MenuItems)
+			{
+				menuItem2.IsEnabled = true;
+			}
+			((NavigationViewItem)navigation.SettingsItem).IsEnabled = true;
+			cancel.Visibility = Visibility.Collapsed;
+			progressPanel.Visibility = Visibility.Collapsed;
+			UpdateStart();
+		}
+		static double Seconds(object v)
+		{
+			string s = (string)v;
+			if (s.Contains(':'))
+			{
+				string[] array = s.Split(':');
+				int num = array.Length;
+				if ((num < 2 || num > 3) ? true : false)
+				{
+					throw new ArgumentException("时间格式无效。");
+				}
+				double total = 0.0;
+				string[] array2 = array;
+				foreach (string p in array2)
+				{
+					total = total * 60.0 + double.Parse(p, CultureInfo.InvariantCulture);
+				}
+				return total;
+			}
+			return double.Parse(s, CultureInfo.InvariantCulture);
+		}
+	}
+
+	private void RenderPreferences()
+	{
+		StopVideoPreview();
+		CancelWaveformLoad();
+		DetachReusableControls();
+		commandArea.Visibility = Visibility.Collapsed;
+		page.Children.Clear();
+		page.Children.Add(Text("设置", 28.0, semibold: true));
+		StackPanel appearance = new StackPanel
+		{
+			Spacing = 16.0
+		};
+		appearance.Children.Add(Text("外观", 18.0, semibold: true));
+		ComboBox theme = new ComboBox
+		{
+			Header = "应用主题",
+			HorizontalAlignment = HorizontalAlignment.Stretch
+		};
+		string[] array = new string[3] { "跟随 Windows", "浅色", "深色" };
+		foreach (string label in array)
+		{
+			theme.Items.Add(label);
+		}
+		theme.SelectedIndex = (int)root.RequestedTheme;
+		theme.SelectionChanged += delegate
+		{
+			root.RequestedTheme = (ElementTheme)theme.SelectedIndex;
+		};
+		appearance.Children.Add(theme);
+		appearance.Children.Add(Text("使用 Windows 原生控件，支持系统主题、高对比度与键盘导航。", 13.0));
+		page.Children.Add(Card(appearance));
+		StackPanel about = new StackPanel
+		{
+			Spacing = 12.0
+		};
+		about.Children.Add(Text("Stillward VideoWorkbench", 20.0, semibold: true));
+		about.Children.Add(Text("本地媒体工作台 · WinUI 3"));
+		about.Children.Add(Text(engine.DescribeFfmpeg(), 13.0));
+		about.Children.Add(Text("文件仅在本机处理，不会上传。", 13.0));
+		page.Children.Add(Card(about));
+		ResetPageScrollPosition();
+	}
+}
+
+internal sealed record WaveformData(float[] Peaks, double DurationSeconds)
+{
+	public float Peak => Peaks.Length == 0 ? 0.0f : Peaks.Max();
+}
+
+internal sealed class AudioWaveformView : Grid
+{
+	private readonly TextBlock titleText = new TextBlock { FontSize = 15.0, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+	private readonly TextBlock messageText = new TextBlock { FontSize = 12.0, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+	private readonly TextBlock footerText = new TextBlock { FontSize = 11.0, Opacity = 0.65 };
+	private readonly Canvas plot = new Canvas { Height = 84.0, MinHeight = 72.0 };
+	private readonly Border plotBackground = new Border
+	{
+		Background = new SolidColorBrush(Color.FromArgb(255, 20, 22, 25)),
+		CornerRadius = new CornerRadius(6.0),
+		Child = null
+	};
+	private readonly Microsoft.UI.Xaml.Shapes.Polygon waveform = new Microsoft.UI.Xaml.Shapes.Polygon
+	{
+		Fill = new SolidColorBrush(Color.FromArgb(70, 52, 183, 235)),
+		Stroke = new SolidColorBrush(Color.FromArgb(235, 72, 195, 245)),
+		StrokeThickness = 1.2
+	};
+	private float[]? samples;
+	private float amplitudeScale = 1.0f;
+	private double sampleDuration;
+	private double durationScale = 0.0;
+	private string title;
+
+	public AudioWaveformView(string title)
+	{
+		this.title = title;
+		RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		RowSpacing = 7.0;
+		HorizontalAlignment = HorizontalAlignment.Stretch;
+		titleText.Text = title;
+		plot.Children.Add(waveform);
+		plotBackground.Child = plot;
+		plotBackground.Padding = new Thickness(8.0, 5.0, 8.0, 5.0);
+		Children.Add(titleText);
+		Grid.SetRow(plotBackground, 1);
+		Children.Add(plotBackground);
+		messageText.Text = "选择媒体后提取波形";
+		Grid.SetRow(messageText, 2);
+		Children.Add(messageText);
+		Grid.SetRow(footerText, 3);
+		Children.Add(footerText);
+		SizeChanged += (_, _) => Redraw();
+	}
+
+	public string Title
+	{
+		get => title;
+		set
+		{
+			title = value;
+			titleText.Text = value;
+		}
+	}
+
+	public void SetMessage(string message)
+	{
+		samples = null;
+		sampleDuration = 0.0;
+		messageText.Text = message;
+		messageText.Visibility = Visibility.Visible;
+		footerText.Text = string.Empty;
+		waveform.Points.Clear();
+	}
+
+	public void SetWaveform(WaveformData? data, float commonPeak, double commonDuration)
+	{
+		if (data == null || data.Peaks.Length == 0)
+		{
+			SetMessage("选择含音频的素材后显示采样波形");
+			return;
+		}
+		samples = data.Peaks;
+		sampleDuration = data.DurationSeconds;
+		amplitudeScale = commonPeak > 0.00001f ? commonPeak : 1.0f;
+		durationScale = Math.Max(data.DurationSeconds, commonDuration);
+		messageText.Visibility = Visibility.Collapsed;
+		footerText.Text = $"00:00 – {FormatTime(data.DurationSeconds)}   ·   共同峰值刻度 {amplitudeScale:0.00}";
+		Redraw();
+	}
+
+	private void Redraw()
+	{
+		waveform.Points.Clear();
+		if (samples == null || samples.Length == 0 || plot.ActualWidth <= 8.0 || plot.ActualHeight <= 8.0) return;
+		double availableWidth = Math.Max(1.0, plot.ActualWidth - 4.0);
+		// Sample bins span the source duration; shorter sources share the same seconds-per-pixel scale.
+		double fraction = durationScale > 0.0 ? Math.Clamp(sampleDuration / durationScale, 0.01, 1.0) : 1.0;
+		double width = availableWidth * fraction;
+		double center = plot.ActualHeight / 2.0;
+		double amplitude = Math.Max(2.0, center - 3.0);
+		Microsoft.UI.Xaml.Media.PointCollection points = new Microsoft.UI.Xaml.Media.PointCollection();
+		for (int index = 0; index < samples.Length; index++)
+		{
+			double x = samples.Length == 1 ? 0.0 : (double)index / (samples.Length - 1) * width;
+			double y = center - Math.Clamp(samples[index] / amplitudeScale, 0.0f, 1.0f) * amplitude;
+			points.Add(new Point(x, y));
+		}
+		for (int index = samples.Length - 1; index >= 0; index--)
+		{
+			double x = samples.Length == 1 ? 0.0 : (double)index / (samples.Length - 1) * width;
+			double y = center + Math.Clamp(samples[index] / amplitudeScale, 0.0f, 1.0f) * amplitude;
+			points.Add(new Point(x, y));
+		}
+		if (points.Count > 0) points.Add(points[0]);
+		waveform.Points = points;
+	}
+
+	private static string FormatTime(double seconds)
+	{
+		TimeSpan value = TimeSpan.FromSeconds(Math.Max(0.0, seconds));
+		return value.TotalHours >= 1.0 ? $"{(int)value.TotalHours:00}:{value.Minutes:00}:{value.Seconds:00}" : $"{value.Minutes:00}:{value.Seconds:00}";
+	}
+}
