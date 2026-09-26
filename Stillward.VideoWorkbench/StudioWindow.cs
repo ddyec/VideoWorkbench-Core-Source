@@ -41,11 +41,15 @@ public sealed class StudioWindow : Window
 
 	private readonly Grid root = new Grid();
 
+	private readonly Grid pageViewport = new Grid
+	{
+		HorizontalAlignment = HorizontalAlignment.Stretch
+	};
+
 	private readonly StackPanel page = new StackPanel
 	{
 		Spacing = 20.0,
 		Padding = new Thickness(32.0, 24.0, 32.0, 32.0),
-		MaxWidth = 1320.0,
 		HorizontalAlignment = HorizontalAlignment.Stretch
 	};
 
@@ -309,14 +313,21 @@ public sealed class StudioWindow : Window
 				}
 			});
 		}
+		pageViewport.Children.Add(page);
 		pageScrollViewer = new ScrollViewer
 		{
-			Content = page,
+			Content = pageViewport,
+			HorizontalAlignment = HorizontalAlignment.Stretch,
+			VerticalAlignment = VerticalAlignment.Stretch,
+			HorizontalContentAlignment = HorizontalAlignment.Stretch,
+			HorizontalScrollMode = ScrollMode.Disabled,
 			HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
 			VerticalScrollBarVisibility = ScrollBarVisibility.Auto
 		};
 		Grid contentGrid = new Grid
 		{
+			HorizontalAlignment = HorizontalAlignment.Stretch,
+			VerticalAlignment = VerticalAlignment.Stretch,
 			RowDefinitions =
 			{
 				new RowDefinition
@@ -610,7 +621,7 @@ public sealed class StudioWindow : Window
 
 	private void ResetPageScrollPosition()
 	{
-		base.DispatcherQueue.TryEnqueue(() => pageScrollViewer.ChangeView(null, 0.0, null, true));
+		base.DispatcherQueue.TryEnqueue(() => pageScrollViewer.ChangeView(0.0, 0.0, null, true));
 	}
 
 	private void DetachReusableControls()
