@@ -1,0 +1,16 @@
+<Application x:Class="Stillward.VideoWorkbench.NativeApp"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <controls:XamlControlsResources />
+      </ResourceDictionary.MergedDictionaries>
+      <Style x:Key="StudioCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+      </Style>
+    </ResourceDictionary>
+  </Application.Resources>
+</Application>
