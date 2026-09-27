@@ -21,6 +21,7 @@ using Windows.Foundation;
 using Windows.Media.Core;
 using Windows.Media.Playback;
 using Windows.Storage;
+using Windows.Storage.FileProperties;
 using Windows.Storage.Pickers;
 using Windows.UI;
 
@@ -28,6 +29,8 @@ namespace Stillward.VideoWorkbench;
 
 public sealed class StudioWindow : Window
 {
+	private sealed record MergePreviewEntry(string Path, Button Button, Border Surface, Border Badge, TextBlock Metadata);
+
 	private readonly MediaEngine engine = new MediaEngine();
 
 	private readonly NavigationView navigation = new NavigationView
@@ -155,6 +158,13 @@ public sealed class StudioWindow : Window
 	};
 
 	private readonly StackPanel videoPreviewSection = new StackPanel { Spacing = 10.0 };
+	private readonly List<MergePreviewEntry> mergePreviewEntries = new List<MergePreviewEntry>();
+	private readonly Dictionary<string, string> mergeMetadataCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+	private readonly Dictionary<string, Task<string>> mergeMetadataTasks = new Dictionary<string, Task<string>>(StringComparer.OrdinalIgnoreCase);
+	private StackPanel? mergePreviewChoiceList;
+	private TextBlock? mergePreviewCurrentLabel;
+	private int selectedMergePreviewIndex;
+	private long mergePreviewListGeneration;
 
 	private readonly Grid previewViewport = new Grid
 	{
@@ -236,6 +246,7 @@ public sealed class StudioWindow : Window
 	private int currentTextFontSize = 42;
 	private bool updatingFontSizeControls;
 	private MediaPlayer? previewPlayer;
+	private string? previewSourcePath;
 	private DispatcherTimer? previewTimer;
 	private long previewGeneration;
 	private double previewAspectRatio = 16.0 / 9.0;
@@ -526,6 +537,10 @@ public sealed class StudioWindow : Window
 	private void RenderOperation()
 	{
 		StopVideoPreview();
+		mergePreviewListGeneration++;
+		mergePreviewEntries.Clear();
+		mergePreviewChoiceList = null;
+		mergePreviewCurrentLabel = null;
 		CancelWaveformLoad();
 		trimStartBox = null;
 		trimEndBox = null;
@@ -891,8 +906,240 @@ public sealed class StudioWindow : Window
 	private void AddSharedVideoPreview()
 	{
 		videoPreviewSection.Children.Add(Text("视频预览", 16.0, semibold: true));
-		videoPreviewSection.Children.Add(previewArea);
+		if (operation == "merge")
+		{
+			Grid previewAndChoices = new Grid
+			{
+				ColumnSpacing = 14.0,
+				RowSpacing = 14.0,
+				HorizontalAlignment = HorizontalAlignment.Stretch
+			};
+			previewAndChoices.Children.Add(previewArea);
+			previewAndChoices.Children.Add(BuildMergePreviewChoicePanel());
+			previewAndChoices.SizeChanged += (_, _) => ArrangeMergePreviewColumns(previewAndChoices);
+			ArrangeMergePreviewColumns(previewAndChoices);
+			videoPreviewSection.Children.Add(previewAndChoices);
+		}
+		else videoPreviewSection.Children.Add(previewArea);
 		UpdatePreviewViewportSize();
+	}
+
+	private Border BuildMergePreviewChoicePanel()
+	{
+		StackPanel content = new StackPanel { Spacing = 8.0 };
+		content.Children.Add(Text("合并顺序", 14.0, semibold: true));
+		mergePreviewCurrentLabel = Text("当前预览：尚未选择素材", 12.0, semibold: true);
+		mergePreviewCurrentLabel.TextWrapping = TextWrapping.Wrap;
+		mergePreviewCurrentLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 190, 207, 223));
+		content.Children.Add(mergePreviewCurrentLabel);
+		mergePreviewChoiceList = new StackPanel { Spacing = 6.0 };
+		mergePreviewChoiceList.Children.Add(Text("添加视频后，可在此选择要核对的素材。", 12.0));
+		ScrollViewer choicesScroll = new ScrollViewer
+		{
+			Content = mergePreviewChoiceList,
+			MaxHeight = 440.0,
+			VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+			HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+			HorizontalAlignment = HorizontalAlignment.Stretch
+		};
+		content.Children.Add(choicesScroll);
+		return new Border
+		{
+			Padding = new Thickness(12.0),
+			CornerRadius = new CornerRadius(10.0),
+			BorderThickness = new Thickness(1.0),
+			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 48, 58, 69)),
+			Background = new SolidColorBrush(Color.FromArgb(255, 20, 25, 31)),
+			HorizontalAlignment = HorizontalAlignment.Stretch,
+			Child = content
+		};
+	}
+
+	private static void ArrangeMergePreviewColumns(Grid grid)
+	{
+		int columns = grid.ActualWidth >= 820.0 ? 2 : 1;
+		if (grid.Tag is int previousColumns && previousColumns == columns) return;
+		grid.Tag = columns;
+		grid.ColumnDefinitions.Clear();
+		grid.RowDefinitions.Clear();
+		if (columns == 2)
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(284.0) });
+			grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		}
+		else
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+			grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+			grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		}
+		for (int child = 0; child < grid.Children.Count; child++)
+		{
+			Grid.SetRow((FrameworkElement)grid.Children[child], columns == 2 ? 0 : child);
+			Grid.SetColumn((FrameworkElement)grid.Children[child], columns == 2 ? child : 0);
+		}
+	}
+
+	private void RefreshMergePreviewChoices()
+	{
+		if (mergePreviewChoiceList == null) return;
+		mergePreviewListGeneration++;
+		mergePreviewEntries.Clear();
+		mergePreviewChoiceList.Children.Clear();
+		if (inputs.Count == 0)
+		{
+			mergePreviewChoiceList.Children.Add(Text("添加视频后，可在此选择要核对的素材。", 12.0));
+			UpdateMergePreviewChoiceHighlight();
+			return;
+		}
+
+		selectedMergePreviewIndex = Math.Clamp(selectedMergePreviewIndex, 0, inputs.Count - 1);
+		long generation = mergePreviewListGeneration;
+		for (int index = 0; index < inputs.Count; index++)
+		{
+			string path = inputs[index];
+			TextBlock ordinal = Text((index + 1).ToString("00", CultureInfo.InvariantCulture), 12.0, semibold: true);
+			ordinal.HorizontalTextAlignment = TextAlignment.Center;
+			ordinal.VerticalAlignment = VerticalAlignment.Center;
+			Border badge = new Border
+			{
+				Width = 30.0,
+				Height = 30.0,
+				CornerRadius = new CornerRadius(15.0),
+				Child = ordinal
+			};
+			StackPanel details = new StackPanel { Spacing = 3.0, VerticalAlignment = VerticalAlignment.Center };
+			TextBlock fileName = Text(Path.GetFileName(path), 12.0, semibold: true);
+			fileName.TextTrimming = TextTrimming.CharacterEllipsis;
+			fileName.TextWrapping = TextWrapping.NoWrap;
+			ToolTipService.SetToolTip(fileName, path);
+			TextBlock metadata = Text(mergeMetadataCache.TryGetValue(path, out string? cached) ? cached : "正在读取视频信息…", 11.0);
+			metadata.Foreground = new SolidColorBrush(Color.FromArgb(255, 151, 166, 181));
+			metadata.TextTrimming = TextTrimming.CharacterEllipsis;
+			metadata.TextWrapping = TextWrapping.NoWrap;
+			details.Children.Add(fileName);
+			details.Children.Add(metadata);
+			Grid row = new Grid { ColumnSpacing = 9.0, VerticalAlignment = VerticalAlignment.Center };
+			row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+			row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+			row.Children.Add(badge);
+			Grid.SetColumn(details, 1);
+			row.Children.Add(details);
+			Border surface = new Border
+			{
+				Padding = new Thickness(8.0),
+				CornerRadius = new CornerRadius(8.0),
+				BorderThickness = new Thickness(1.0),
+				Child = row
+			};
+			int itemIndex = index;
+			Button button = new Button
+			{
+				Content = surface,
+				Padding = new Thickness(0.0),
+				HorizontalAlignment = HorizontalAlignment.Stretch,
+				HorizontalContentAlignment = HorizontalAlignment.Stretch,
+				Background = new SolidColorBrush(Colors.Transparent),
+				BorderThickness = new Thickness(0.0)
+			};
+			button.Click += (_, _) => SelectMergePreviewItem(itemIndex);
+			mergePreviewChoiceList.Children.Add(button);
+			mergePreviewEntries.Add(new MergePreviewEntry(path, button, surface, badge, metadata));
+			if (!mergeMetadataCache.ContainsKey(path)) _ = LoadMergeMetadataForItemAsync(path, metadata, generation);
+		}
+		UpdateMergePreviewChoiceHighlight();
+	}
+
+	private void UpdateMergePreviewChoiceHighlight()
+	{
+		for (int index = 0; index < mergePreviewEntries.Count; index++)
+		{
+			bool selected = index == selectedMergePreviewIndex;
+			MergePreviewEntry entry = mergePreviewEntries[index];
+			entry.Surface.Background = new SolidColorBrush(selected ? Color.FromArgb(255, 35, 56, 75) : Color.FromArgb(255, 27, 32, 39));
+			entry.Surface.BorderBrush = new SolidColorBrush(selected ? Color.FromArgb(255, 83, 157, 211) : Color.FromArgb(255, 54, 63, 73));
+			entry.Badge.Background = new SolidColorBrush(selected ? Color.FromArgb(255, 46, 124, 181) : Color.FromArgb(255, 48, 57, 67));
+			((TextBlock)entry.Badge.Child).Foreground = new SolidColorBrush(selected ? Colors.White : Color.FromArgb(255, 199, 209, 219));
+		}
+		if (mergePreviewCurrentLabel != null)
+		{
+			mergePreviewCurrentLabel.Text = inputs.Count == 0
+				? "当前预览：尚未选择素材"
+				: $"当前预览：第 {selectedMergePreviewIndex + 1} 条 / 共 {inputs.Count} 条 · {Path.GetFileName(inputs[selectedMergePreviewIndex])}";
+		}
+	}
+
+	private void SelectMergePreviewItem(int index)
+	{
+		if (operation != "merge" || index < 0 || index >= inputs.Count) return;
+		selectedMergePreviewIndex = index;
+		UpdateMergePreviewChoiceHighlight();
+		UpdateMergePreviewSource();
+	}
+
+	private void UpdateMergePreviewSource()
+	{
+		if (operation != "merge") return;
+		if (inputs.Count == 0)
+		{
+			StopVideoPreview();
+			return;
+		}
+		selectedMergePreviewIndex = Math.Clamp(selectedMergePreviewIndex, 0, inputs.Count - 1);
+		string path = inputs[selectedMergePreviewIndex];
+		if (IsAudioPath(path))
+		{
+			StopVideoPreview();
+			previewHint.Text = "该素材没有视频画面可供预览。";
+			previewPlaceholder.Text = "仅含音频的素材无法预览";
+			return;
+		}
+		if (previewPlayer == null || !string.Equals(previewSourcePath, path, StringComparison.OrdinalIgnoreCase))
+			_ = LoadVideoPreviewAsync(path);
+	}
+
+	private async Task LoadMergeMetadataForItemAsync(string path, TextBlock target, long generation)
+	{
+		string metadata;
+		try
+		{
+			if (mergeMetadataCache.TryGetValue(path, out string? cached)) metadata = cached;
+			else
+			{
+				if (!mergeMetadataTasks.TryGetValue(path, out Task<string>? task))
+				{
+					task = ReadMergeVideoMetadataAsync(path);
+					mergeMetadataTasks[path] = task;
+				}
+				metadata = await task;
+				mergeMetadataCache[path] = metadata;
+				mergeMetadataTasks.Remove(path);
+			}
+		}
+		catch
+		{
+			metadata = "无法读取视频信息";
+		}
+		if (generation != mergePreviewListGeneration || operation != "merge") return;
+		target.Text = metadata;
+	}
+
+	private static async Task<string> ReadMergeVideoMetadataAsync(string path)
+	{
+		try
+		{
+			StorageFile file = await StorageFile.GetFileFromPathAsync(path);
+			VideoProperties properties = await file.Properties.GetVideoPropertiesAsync();
+			List<string> details = new List<string>(2);
+			if (properties.Duration > TimeSpan.Zero) details.Add(FormatTimelineTime(properties.Duration.TotalSeconds));
+			if (properties.Width > 0 && properties.Height > 0) details.Add($"{properties.Width} × {properties.Height}");
+			return details.Count > 0 ? string.Join(" · ", details) : "未提供时长或分辨率";
+		}
+		catch
+		{
+			return "无法读取视频信息";
+		}
 	}
 
 	private void AddAudioWaveforms()
@@ -1400,6 +1647,7 @@ public sealed class StudioWindow : Window
 	private async Task LoadVideoPreviewAsync(string path)
 	{
 		StopVideoPreview();
+		previewSourcePath = path;
 		previewHint.Text = "正在加载视频预览…";
 		previewPlaceholder.Text = "正在载入视频画面…";
 		long generation = previewGeneration;
@@ -1586,6 +1834,7 @@ public sealed class StudioWindow : Window
 	private void StopVideoPreview()
 	{
 		previewGeneration++;
+		previewSourcePath = null;
 		previewTimer?.Stop();
 		previewTimer = null;
 		mediaDurationSeconds = 0.0;
@@ -1991,6 +2240,8 @@ public sealed class StudioWindow : Window
 			{
 				Button up = Action("上移", delegate
 				{
+					if (selectedMergePreviewIndex == index) selectedMergePreviewIndex = index - 1;
+				else if (selectedMergePreviewIndex == index - 1) selectedMergePreviewIndex = index;
 					List<string> list = inputs;
 					int index2 = index - 1;
 					List<string> list2 = inputs;
@@ -2006,7 +2257,14 @@ public sealed class StudioWindow : Window
 			}
 			buttons.Children.Add(Action("移除", delegate
 			{
+				if (operation == "merge")
+				{
+					if (index < selectedMergePreviewIndex) selectedMergePreviewIndex--;
+					else if (index == selectedMergePreviewIndex) selectedMergePreviewIndex = Math.Min(index, inputs.Count - 2);
+				}
 				inputs.RemoveAt(index);
+				if (inputs.Count == 0) selectedMergePreviewIndex = 0;
+				else selectedMergePreviewIndex = Math.Clamp(selectedMergePreviewIndex, 0, inputs.Count - 1);
 				RenderFiles();
 				UpdateStart();
 			}));
@@ -2018,7 +2276,14 @@ public sealed class StudioWindow : Window
 		{
 			files.Children.Add(Text("替换音轨：" + Path.GetFileName(secondary)));
 		}
-		if (UsesVideoPreview())
+		if (operation == "merge")
+		{
+			if (inputs.Count == 0) selectedMergePreviewIndex = 0;
+			else selectedMergePreviewIndex = Math.Clamp(selectedMergePreviewIndex, 0, inputs.Count - 1);
+			RefreshMergePreviewChoices();
+			UpdateMergePreviewSource();
+		}
+		else if (UsesVideoPreview())
 		{
 			if (inputs.Count > 0 && !IsAudioPath(inputs[0])) _ = LoadVideoPreviewAsync(inputs[0]);
 			else StopVideoPreview();
