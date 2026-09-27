@@ -523,6 +523,15 @@ public sealed class StudioWindow : Window
 		return (Style)Application.Current.Resources["StudioCardStyle"];
 	}
 
+	private static Brush ThemeBrush(string key, Color fallback)
+	{
+		if (Application.Current.Resources.TryGetValue(key, out object resource) && resource is Brush brush)
+		{
+			return brush;
+		}
+		return new SolidColorBrush(fallback);
+	}
+
 	private Button Action(string label, Action action)
 	{
 		Button button = new Button();
@@ -969,7 +978,7 @@ public sealed class StudioWindow : Window
 		content.Children.Add(Text("合并顺序", 14.0, semibold: true));
 		mergePreviewCurrentLabel = Text("当前预览：尚未选择素材", 12.0, semibold: true);
 		mergePreviewCurrentLabel.TextWrapping = TextWrapping.Wrap;
-		mergePreviewCurrentLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 190, 207, 223));
+		mergePreviewCurrentLabel.Foreground = ThemeBrush("TextFillColorPrimaryBrush", Colors.White);
 		content.Children.Add(mergePreviewCurrentLabel);
 		mergePreviewChoiceList = new StackPanel { Spacing = 6.0 };
 		mergePreviewChoiceList.Children.Add(Text("添加视频后，可在此选择要核对的素材。", 12.0));
@@ -987,8 +996,8 @@ public sealed class StudioWindow : Window
 			Padding = new Thickness(12.0),
 			CornerRadius = new CornerRadius(10.0),
 			BorderThickness = new Thickness(1.0),
-			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 48, 58, 69)),
-			Background = new SolidColorBrush(Color.FromArgb(255, 20, 25, 31)),
+			BorderBrush = ThemeBrush("CardStrokeColorDefaultBrush", Color.FromArgb(255, 48, 58, 69)),
+			Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 20, 25, 31)),
 			HorizontalAlignment = HorizontalAlignment.Stretch,
 			Child = content
 		};
@@ -1054,7 +1063,7 @@ public sealed class StudioWindow : Window
 			fileName.TextWrapping = TextWrapping.NoWrap;
 			ToolTipService.SetToolTip(fileName, path);
 			TextBlock metadata = Text(mergeMetadataCache.TryGetValue(path, out string? cached) ? cached : "正在读取视频信息…", 11.0);
-			metadata.Foreground = new SolidColorBrush(Color.FromArgb(255, 151, 166, 181));
+			metadata.Foreground = ThemeBrush("TextFillColorSecondaryBrush", Color.FromArgb(255, 151, 166, 181));
 			metadata.TextTrimming = TextTrimming.CharacterEllipsis;
 			metadata.TextWrapping = TextWrapping.NoWrap;
 			details.Children.Add(fileName);
@@ -1096,10 +1105,10 @@ public sealed class StudioWindow : Window
 		{
 			bool selected = index == selectedMergePreviewIndex;
 			MergePreviewEntry entry = mergePreviewEntries[index];
-			entry.Surface.Background = new SolidColorBrush(selected ? Color.FromArgb(255, 35, 56, 75) : Color.FromArgb(255, 27, 32, 39));
-			entry.Surface.BorderBrush = new SolidColorBrush(selected ? Color.FromArgb(255, 83, 157, 211) : Color.FromArgb(255, 54, 63, 73));
-			entry.Badge.Background = new SolidColorBrush(selected ? Color.FromArgb(255, 46, 124, 181) : Color.FromArgb(255, 48, 57, 67));
-			((TextBlock)entry.Badge.Child).Foreground = new SolidColorBrush(selected ? Colors.White : Color.FromArgb(255, 199, 209, 219));
+			entry.Surface.Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 27, 32, 39));
+			entry.Surface.BorderBrush = ThemeBrush(selected ? "AccentFillColorDefaultBrush" : "CardStrokeColorDefaultBrush", selected ? Color.FromArgb(255, 83, 157, 211) : Color.FromArgb(255, 54, 63, 73));
+			entry.Badge.Background = ThemeBrush(selected ? "AccentFillColorDefaultBrush" : "ControlFillColorSecondaryBrush", selected ? Color.FromArgb(255, 46, 124, 181) : Color.FromArgb(255, 48, 57, 67));
+			((TextBlock)entry.Badge.Child).Foreground = ThemeBrush(selected ? "TextOnAccentFillColorPrimaryBrush" : "TextFillColorPrimaryBrush", Colors.White);
 		}
 		if (mergePreviewCurrentLabel != null)
 		{
@@ -1380,7 +1389,7 @@ public sealed class StudioWindow : Window
 		previewSeek = new Slider { Minimum = 0.0, Maximum = 1.0, IsEnabled = false };
 		previewClock = Text("播放位置 00:00.000 / 00:00.000", 12.0, semibold: true);
 		previewClock.FontFamily = new FontFamily("Segoe UI");
-		previewClock.Foreground = new SolidColorBrush(Color.FromArgb(255, 185, 198, 212));
+		previewClock.Foreground = ThemeBrush("TextFillColorSecondaryBrush", Color.FromArgb(255, 185, 198, 212));
 		previewClock.TextAlignment = TextAlignment.Right;
 		previewClock.HorizontalAlignment = HorizontalAlignment.Right;
 		trimRangeCanvas = new Canvas
@@ -1394,14 +1403,14 @@ public sealed class StudioWindow : Window
 		{
 			Height = 6.0,
 			CornerRadius = new CornerRadius(3.0),
-			Background = new SolidColorBrush(Color.FromArgb(255, 50, 58, 68)),
+			Background = ThemeBrush("ControlFillColorSecondaryBrush", Color.FromArgb(255, 50, 58, 68)),
 			IsHitTestVisible = false
 		};
 		trimSelection = new Border
 		{
 			Height = 6.0,
 			CornerRadius = new CornerRadius(3.0),
-			Background = new SolidColorBrush(Color.FromArgb(255, 48, 119, 175)),
+			Background = ThemeBrush("AccentFillColorDefaultBrush", Color.FromArgb(255, 48, 119, 175)),
 			IsHitTestVisible = false
 		};
 		trimStartThumb = CreateTrimThumb();
@@ -1411,27 +1420,27 @@ public sealed class StudioWindow : Window
 			Width = 2.0,
 			Height = 28.0,
 			CornerRadius = new CornerRadius(1.0),
-			Background = new SolidColorBrush(Color.FromArgb(255, 239, 245, 251)),
+			Background = ThemeBrush("TextFillColorPrimaryBrush", Color.FromArgb(255, 239, 245, 251)),
 			IsHitTestVisible = false
 		};
 		trimPlayheadCap = new Microsoft.UI.Xaml.Shapes.Ellipse
 		{
 			Width = 8.0,
 			Height = 8.0,
-			Fill = new SolidColorBrush(Color.FromArgb(255, 239, 245, 251)),
-			Stroke = new SolidColorBrush(Color.FromArgb(255, 22, 28, 35)),
+			Fill = ThemeBrush("TextFillColorPrimaryBrush", Color.FromArgb(255, 239, 245, 251)),
+			Stroke = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 22, 28, 35)),
 			StrokeThickness = 1.0,
 			IsHitTestVisible = false
 		};
 		trimRangeLabel = Text("选区 00:00.000 → 00:10.000 · 时长 00:10.000", 12.0, semibold: true);
-		trimRangeLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 218, 226, 235));
+		trimRangeLabel.Foreground = ThemeBrush("TextFillColorSecondaryBrush", Color.FromArgb(255, 218, 226, 235));
 		previewSeekEventAttached = false;
 		trimRangeEventsAttached = false;
 		Grid timelineHeader = new Grid { ColumnSpacing = 12.0, VerticalAlignment = VerticalAlignment.Center };
 		timelineHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 		timelineHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 		TextBlock rangeHeading = Text("时间范围", 14.0, semibold: true);
-		rangeHeading.Foreground = new SolidColorBrush(Color.FromArgb(255, 239, 243, 248));
+		rangeHeading.Foreground = ThemeBrush("TextFillColorPrimaryBrush", Colors.White);
 		timelineHeader.Children.Add(rangeHeading);
 		Grid.SetColumn(previewClock, 1);
 		timelineHeader.Children.Add(previewClock);
@@ -1439,7 +1448,7 @@ public sealed class StudioWindow : Window
 		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 		TextBlock seekLabel = Text("预览", 12.0);
-		seekLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 155, 169, 184));
+		seekLabel.Foreground = ThemeBrush("TextFillColorSecondaryBrush", Color.FromArgb(255, 155, 169, 184));
 		seekRow.Children.Add(seekLabel);
 		Grid.SetColumn(previewSeek, 1);
 		previewSeek.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -1507,7 +1516,7 @@ public sealed class StudioWindow : Window
 		{
 			StackPanel timeInputs = new StackPanel { Spacing = 8.0 };
 			TextBlock timeHeading = Text("时间精调", 14.0, semibold: true);
-			timeHeading.Foreground = new SolidColorBrush(Color.FromArgb(255, 239, 243, 248));
+			timeHeading.Foreground = ThemeBrush("TextFillColorPrimaryBrush", Colors.White);
 			timeInputs.Children.Add(timeHeading);
 			Input("start", "开始时间（秒）", "0", timeInputs);
 			Input("end", "结束时间（秒）", "5", timeInputs);
@@ -1521,8 +1530,8 @@ public sealed class StudioWindow : Window
 				Padding = new Thickness(12.0),
 				CornerRadius = new CornerRadius(8.0),
 				BorderThickness = new Thickness(1.0),
-				BorderBrush = new SolidColorBrush(Color.FromArgb(255, 45, 54, 64)),
-				Background = new SolidColorBrush(Color.FromArgb(255, 19, 24, 30)),
+				BorderBrush = ThemeBrush("CardStrokeColorDefaultBrush", Color.FromArgb(255, 45, 54, 64)),
+				Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 19, 24, 30)),
 				Child = timeInputs
 			};
 			Grid timelineAndTimes = new Grid
@@ -1545,8 +1554,8 @@ public sealed class StudioWindow : Window
 			Padding = new Thickness(16.0, 14.0, 16.0, 14.0),
 			CornerRadius = new CornerRadius(12.0),
 			BorderThickness = new Thickness(1.0),
-			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 52, 61, 72)),
-			Background = new SolidColorBrush(Color.FromArgb(255, 23, 28, 35)),
+			BorderBrush = ThemeBrush("CardStrokeColorDefaultBrush", Color.FromArgb(255, 52, 61, 72)),
+			Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 23, 28, 35)),
 			Child = timelineSurfaceContent
 		};
 		videoPreviewSection.Children.Add(trimTimelineSurface);
@@ -1584,8 +1593,8 @@ public sealed class StudioWindow : Window
 			Width = TrimThumbWidth,
 			Height = TrimThumbHeight,
 			CornerRadius = new CornerRadius(6.0),
-			Background = new SolidColorBrush(Color.FromArgb(255, 29, 38, 48)),
-			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 119, 176, 220)),
+			Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 29, 38, 48)),
+			BorderBrush = ThemeBrush("AccentFillColorDefaultBrush", Color.FromArgb(255, 119, 176, 220)),
 			BorderThickness = new Thickness(1.0),
 			IsHitTestVisible = false,
 			Child = new Border
@@ -1593,7 +1602,7 @@ public sealed class StudioWindow : Window
 				Width = 2.0,
 				Height = 10.0,
 				CornerRadius = new CornerRadius(1.0),
-				Background = new SolidColorBrush(Color.FromArgb(255, 208, 223, 238)),
+				Background = ThemeBrush("TextFillColorPrimaryBrush", Color.FromArgb(255, 208, 223, 238)),
 				HorizontalAlignment = HorizontalAlignment.Center,
 				VerticalAlignment = VerticalAlignment.Center
 			}
