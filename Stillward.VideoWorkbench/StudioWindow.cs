@@ -596,12 +596,14 @@ public sealed class StudioWindow : Window
 		source.Children.Add(commands);
 		source.Children.Add(files);
 		editable.Children.Add(Card(source));
+		Border? videoPreviewCard = null;
 		if (UsesVideoPreview())
 		{
 			AddSharedVideoPreview();
 			if (operation is "trim" or "text") AddTrimPreview();
 			if (operation == "text") videoPreviewSection.Children.Add(Text("拖动画面中的文字调整位置。预览字号为近似值；导出文字含 2 px 黑色描边，实际效果以成片为准。", 12.0));
-			editable.Children.Add(Card(videoPreviewSection));
+			videoPreviewCard = Card(videoPreviewSection);
+			if (operation != "text") editable.Children.Add(videoPreviewCard);
 		}
 		settings.Children.Add(Text(operation == "text" ? "文字设置" : "处理设置", 18.0, semibold: true));
 		switch (operation)
@@ -686,12 +688,26 @@ public sealed class StudioWindow : Window
 		note.Opacity = 0.7;
 		settings.Children.Add(note);
 		Border settingsCard = Card(settings);
-		if (operation == "text")
+		if (operation == "text" && videoPreviewCard != null)
 		{
-			settingsCard.MaxWidth = 1040.0;
-			settingsCard.HorizontalAlignment = HorizontalAlignment.Center;
+			settingsCard.HorizontalAlignment = HorizontalAlignment.Stretch;
+			settingsCard.VerticalAlignment = VerticalAlignment.Top;
+			videoPreviewCard.HorizontalAlignment = HorizontalAlignment.Stretch;
+			videoPreviewCard.VerticalAlignment = VerticalAlignment.Top;
+			Grid editorWorkspace = new Grid
+			{
+				ColumnSpacing = 20.0,
+				RowSpacing = 20.0,
+				HorizontalAlignment = HorizontalAlignment.Stretch,
+				VerticalAlignment = VerticalAlignment.Top
+			};
+			editorWorkspace.Children.Add(videoPreviewCard);
+			editorWorkspace.Children.Add(settingsCard);
+			editorWorkspace.SizeChanged += (_, _) => ArrangeTextEditorColumns(editorWorkspace);
+			ArrangeTextEditorColumns(editorWorkspace);
+			editable.Children.Add(editorWorkspace);
 		}
-		editable.Children.Add(settingsCard);
+		else editable.Children.Add(settingsCard);
 		StackPanel save = new StackPanel
 		{
 			Spacing = 12.0
@@ -707,6 +723,32 @@ public sealed class StudioWindow : Window
 		RenderFiles();
 		UpdateStart();
 		ResetPageScrollPosition();
+	}
+
+	private static void ArrangeTextEditorColumns(Grid grid)
+	{
+		int columns = grid.ActualWidth >= 940.0 ? 2 : 1;
+		if (grid.Tag is int previousColumns && previousColumns == columns) return;
+		grid.Tag = columns;
+		grid.ColumnDefinitions.Clear();
+		grid.RowDefinitions.Clear();
+		if (columns == 2)
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.12, GridUnitType.Star) });
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.88, GridUnitType.Star) });
+			grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		}
+		else
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+			grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+			grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		}
+		for (int child = 0; child < grid.Children.Count; child++)
+		{
+			Grid.SetRow((FrameworkElement)grid.Children[child], columns == 2 ? 0 : child);
+			Grid.SetColumn((FrameworkElement)grid.Children[child], columns == 2 ? child : 0);
+		}
 	}
 
 	private void ResetPageScrollPosition()
