@@ -24,6 +24,7 @@
     <Compile Include="Stillward.VideoWorkbench\NativeApp.cs" />
     <Compile Include="Stillward.VideoWorkbench\StudioWindow.cs" />
     <Compile Include="Stillward.VideoWorkbench\MediaEngine.cs" />
+    <Compile Include="Stillward.VideoWorkbench\TextFontCatalog.cs" />
     <Compile Include="Stillward.VideoWorkbench\JobRequest.cs" />
     <Compile Include="Stillward.VideoWorkbench\JobProgress.cs" />
     <Compile Include="Stillward.VideoWorkbench\JobResult.cs" />

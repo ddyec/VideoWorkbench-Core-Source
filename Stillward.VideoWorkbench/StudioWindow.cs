@@ -228,6 +228,7 @@ public sealed class StudioWindow : Window
 	private NumberBox? textYBox;
 	private NumberBox? textFontSizeBox;
 	private Slider? textFontSizeSlider;
+	private string currentTextFontId = TextFontCatalog.DefaultId;
 	private StackPanel? textColorSwatches;
 	private TextBlock? textColorHexLabel;
 	private readonly List<(Border Swatch, Color Color)> textColorSwatchBorders = new List<(Border, Color)>();
@@ -276,7 +277,7 @@ public sealed class StudioWindow : Window
 		("denoise", "音频净化", "\ue720", "使用本地 AI 减少背景噪声，让语音更清晰。", "RNNoise 适合语音录音。建议先选均衡；强力模式可能削弱音乐和环境声。"),
 		("trim", "截取片段", "\ue8c6", "设置开始和结束时间，导出一个新片段。", "时间使用秒数或 HH:MM:SS；精确截取会重新编码视频。"),
 		("merge", "视频合并", "\ue8f1", "按照素材顺序，将多个视频合并为一个。", "素材会按比例缩放并补边。每个源视频都需要带音轨。"),
-		("text", "添加文字", "\ue8d2", "为指定时间区间添加固定位置的文字。", "坐标从画面左上角开始；中文使用微软雅黑并添加深色描边。"),
+		("text", "添加文字", "\ue8d2", "为指定时间区间添加固定位置的文字。", "坐标从画面左上角开始；拖动预览文字可调整位置。导出文字带深色描边。"),
 		("erase", "区域处理", "\ue7a7", "对指定矩形区域进行模糊或黑色遮盖。", "仅处理固定区域，不会恢复原本被遮挡的画面内容。")
 	};
 
@@ -539,6 +540,7 @@ public sealed class StudioWindow : Window
 		{
 			textColor = Colors.White;
 			currentTextFontSize = 42;
+			currentTextFontId = TextFontCatalog.ResolveAvailableId(TextFontCatalog.DefaultId);
 		}
 		mediaDurationSeconds = 0.0;
 		trimStartSeconds = 0.0;
@@ -601,7 +603,7 @@ public sealed class StudioWindow : Window
 			if (operation == "text") videoPreviewSection.Children.Add(Text("拖动画面中的文字调整位置。预览字号为近似值；导出文字含 2 px 黑色描边，实际效果以成片为准。", 12.0));
 			editable.Children.Add(Card(videoPreviewSection));
 		}
-		settings.Children.Add(Text("处理设置", 18.0, semibold: true));
+		settings.Children.Add(Text(operation == "text" ? "文字设置" : "处理设置", 18.0, semibold: true));
 		switch (operation)
 		{
 		case "extract":
@@ -647,15 +649,19 @@ public sealed class StudioWindow : Window
 			});
 			break;
 		case "text":
-			Input("text", "文字内容", "示例文字");
-			Times("5");
+			StackPanel textSettings = new StackPanel { Spacing = 14.0 };
+			Input("text", "文字内容", "示例文字", textSettings);
+			Grid coordinates = Columns(2, textSettings);
 			Numbers(new(string, string, int)[2]
 			{
 				("x", "X 坐标", 50),
 				("y", "Y 坐标", 50)
-			});
-			AddTextFontSizeControl();
-			AddTextColorControls();
+			}, coordinates);
+			Grid typography = Columns(2, textSettings);
+			AddTextFontSizeControl(typography);
+			AddTextFontSelector(typography);
+			AddTextColorControls(textSettings);
+			settings.Children.Add(textSettings);
 			break;
 		case "erase":
 			Choice("mode", "处理方式", new(string, string)[2]
@@ -679,7 +685,13 @@ public sealed class StudioWindow : Window
 		note.Text = op.Item5;
 		note.Opacity = 0.7;
 		settings.Children.Add(note);
-		editable.Children.Add(Card(settings));
+		Border settingsCard = Card(settings);
+		if (operation == "text")
+		{
+			settingsCard.MaxWidth = 1040.0;
+			settingsCard.HorizontalAlignment = HorizontalAlignment.Center;
+		}
+		editable.Children.Add(settingsCard);
 		StackPanel save = new StackPanel
 		{
 			Spacing = 12.0
@@ -791,7 +803,7 @@ public sealed class StudioWindow : Window
 		(parent ?? settings).Children.Add(box);
 	}
 
-	private Grid Columns(int count)
+	private Grid Columns(int count, Panel? parent = null)
 	{
 		Grid grid = new Grid
 		{
@@ -801,7 +813,7 @@ public sealed class StudioWindow : Window
 		};
 		grid.SizeChanged += (_, _) => ArrangeResponsiveColumns(grid, count);
 		ArrangeResponsiveColumns(grid, count);
-		settings.Children.Add(grid);
+		(parent ?? settings).Children.Add(grid);
 		return grid;
 	}
 
@@ -1162,21 +1174,79 @@ public sealed class StudioWindow : Window
 		timelineContent.Children.Add(trimRangeCanvas);
 		timelineContent.Children.Add(seekRow);
 		timelineContent.Children.Add(trimRangeLabel);
+		UIElement timelineSurfaceContent = timelineContent;
+		if (operation == "text")
+		{
+			StackPanel timeInputs = new StackPanel { Spacing = 8.0 };
+			TextBlock timeHeading = Text("时间精调", 14.0, semibold: true);
+			timeHeading.Foreground = new SolidColorBrush(Color.FromArgb(255, 239, 243, 248));
+			timeInputs.Children.Add(timeHeading);
+			Input("start", "开始时间（秒）", "0", timeInputs);
+			Input("end", "结束时间（秒）", "5", timeInputs);
+			foreach (TextBox box in timeInputs.Children.OfType<TextBox>())
+			{
+				box.MinWidth = 176.0;
+				box.HorizontalAlignment = HorizontalAlignment.Stretch;
+			}
+			Border timeInputsSurface = new Border
+			{
+				Padding = new Thickness(12.0),
+				CornerRadius = new CornerRadius(8.0),
+				BorderThickness = new Thickness(1.0),
+				BorderBrush = new SolidColorBrush(Color.FromArgb(255, 45, 54, 64)),
+				Background = new SolidColorBrush(Color.FromArgb(255, 19, 24, 30)),
+				Child = timeInputs
+			};
+			Grid timelineAndTimes = new Grid
+			{
+				ColumnSpacing = 16.0,
+				RowSpacing = 12.0,
+				HorizontalAlignment = HorizontalAlignment.Stretch
+			};
+			timelineAndTimes.Children.Add(timelineContent);
+			timelineAndTimes.Children.Add(timeInputsSurface);
+			timelineAndTimes.SizeChanged += (_, _) => ArrangeTimelineAndTimeInputs(timelineAndTimes);
+			ArrangeTimelineAndTimeInputs(timelineAndTimes);
+			timelineSurfaceContent = timelineAndTimes;
+		}
 		trimTimelineSurface = new Border
 		{
-			MaxWidth = 760.0,
-			HorizontalAlignment = HorizontalAlignment.Center,
+			MaxWidth = operation == "text" ? 1080.0 : 760.0,
+			HorizontalAlignment = operation == "text" ? HorizontalAlignment.Stretch : HorizontalAlignment.Center,
 			Margin = new Thickness(0.0, 4.0, 0.0, 0.0),
 			Padding = new Thickness(16.0, 14.0, 16.0, 14.0),
 			CornerRadius = new CornerRadius(12.0),
 			BorderThickness = new Thickness(1.0),
 			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 52, 61, 72)),
 			Background = new SolidColorBrush(Color.FromArgb(255, 23, 28, 35)),
-			Child = timelineContent
+			Child = timelineSurfaceContent
 		};
 		videoPreviewSection.Children.Add(trimTimelineSurface);
 		trimRangeCanvas.IsHitTestVisible = false;
 		UpdateTrimRangeVisual();
+	}
+
+	private static void ArrangeTimelineAndTimeInputs(Grid grid)
+	{
+		int columns = grid.ActualWidth >= 760.0 ? 2 : 1;
+		int rows = columns == 2 ? 1 : 2;
+		grid.ColumnDefinitions.Clear();
+		grid.RowDefinitions.Clear();
+		if (columns == 2)
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(232.0) });
+		}
+		else
+		{
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		}
+		for (int row = 0; row < rows; row++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+		for (int child = 0; child < grid.Children.Count; child++)
+		{
+			Grid.SetRow((FrameworkElement)grid.Children[child], columns == 2 ? 0 : child);
+			Grid.SetColumn((FrameworkElement)grid.Children[child], columns == 2 ? child : 0);
+		}
 	}
 
 	private static Border CreateTrimThumb()
@@ -1509,9 +1579,9 @@ public sealed class StudioWindow : Window
 		previewClock.Text = $"播放位置 {FormatTimelineTime(0.0)} / {FormatTimelineTime(0.0)}";
 	}
 
-	private void Numbers((string Key, string Label, int Value)[] fields)
+	private void Numbers((string Key, string Label, int Value)[] fields, Panel? parent = null)
 	{
-		Grid row = Columns(fields.Length);
+		Grid row = Columns(fields.Length, parent);
 		for (int i = 0; i < fields.Length; i++)
 		{
 			(string Key, string Label, int Value) f = fields[i];
@@ -1553,7 +1623,7 @@ public sealed class StudioWindow : Window
 		}
 	}
 
-	private void AddTextFontSizeControl()
+	private void AddTextFontSizeControl(Panel? parent = null)
 	{
 		const int minimum = 8;
 		const int maximum = 192;
@@ -1596,7 +1666,7 @@ public sealed class StudioWindow : Window
 		row.Children.Add(slider);
 		row.Children.Add(numeric);
 		section.Children.Add(row);
-		settings.Children.Add(section);
+		(parent ?? settings).Children.Add(section);
 
 		textFontSizeSlider = slider;
 		textFontSizeBox = numeric;
@@ -1618,6 +1688,59 @@ public sealed class StudioWindow : Window
 		SetTextFontSize(currentTextFontSize);
 	}
 
+	private void AddTextFontSelector(Panel? parent = null)
+	{
+		StackPanel section = new StackPanel { Spacing = 6.0 };
+		ComboBox combo = new ComboBox
+		{
+			Header = "字体家族",
+			HorizontalAlignment = HorizontalAlignment.Stretch,
+			MinWidth = 180.0
+		};
+		foreach (TextFontChoice choice in TextFontCatalog.Choices)
+		{
+			ComboBoxItem item = new ComboBoxItem
+			{
+				Content = choice.Label,
+				Tag = choice.Id,
+				IsEnabled = TextFontCatalog.IsAvailable(choice.Id)
+			};
+			combo.Items.Add(item);
+		}
+		currentTextFontId = TextFontCatalog.ResolveAvailableId(currentTextFontId);
+		int selectedIndex = TextFontCatalog.Choices.ToList().FindIndex(choice => choice.Id == currentTextFontId);
+		combo.SelectedIndex = Math.Max(0, selectedIndex);
+		bool hasInstalledFont = TextFontCatalog.Choices.Any(choice => TextFontCatalog.IsAvailable(choice.Id));
+		combo.IsEnabled = hasInstalledFont;
+		TextBlock availability = Text(hasInstalledFont
+			? (TextFontCatalog.Choices.Any(choice => !TextFontCatalog.IsAvailable(choice.Id)) ? "缺失字体已禁用；预览和导出使用相同字体。" : "预览和导出使用相同字体。")
+			: "未找到可用字体；预览使用系统回退字体，导出使用 FFmpeg 默认字体。", 12.0);
+		availability.TextWrapping = TextWrapping.Wrap;
+		availability.Foreground = new SolidColorBrush(Color.FromArgb(255, 145, 158, 173));
+		section.Children.Add(combo);
+		section.Children.Add(availability);
+		(parent ?? settings).Children.Add(section);
+
+		values["fontFamily"] = () => currentTextFontId;
+		combo.SelectionChanged += (_, _) =>
+		{
+			if (combo.SelectedItem is ComboBoxItem { Tag: string id } && TextFontCatalog.IsAvailable(id))
+			{
+				currentTextFontId = id;
+				ApplyTextFontChoice(id);
+			}
+		};
+		ApplyTextFontChoice(currentTextFontId);
+	}
+
+	private void ApplyTextFontChoice(string id)
+	{
+		string family = TextFontCatalog.GetUiFamily(id);
+		textOverlay.FontFamily = new FontFamily(family);
+		foreach (TextBlock outline in textOverlayOutline) outline.FontFamily = new FontFamily(family);
+		UpdateTextPreviewOverlay();
+	}
+
 	private void SetTextFontSize(int value)
 	{
 		currentTextFontSize = Math.Clamp(value, 8, 192);
@@ -1628,7 +1751,7 @@ public sealed class StudioWindow : Window
 		UpdateTextPreviewOverlay();
 	}
 
-	private void AddTextColorControls()
+	private void AddTextColorControls(Panel? parent = null)
 	{
 		StackPanel section = new StackPanel { Spacing = 8.0 };
 		Grid heading = new Grid { ColumnSpacing = 12.0 };
@@ -1680,7 +1803,7 @@ public sealed class StudioWindow : Window
 		choices.Children.Add(textColorSwatches);
 		choices.Children.Add(custom);
 		section.Children.Add(choices);
-		settings.Children.Add(section);
+		(parent ?? settings).Children.Add(section);
 		values["textColor"] = () => FormatTextColor(textColor);
 		SetTextColor(textColor);
 	}

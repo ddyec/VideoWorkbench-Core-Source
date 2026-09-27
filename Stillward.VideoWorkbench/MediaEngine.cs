@@ -626,7 +626,7 @@ public sealed class MediaEngine
 		string textPath = Path.Combine(Path.GetTempPath(), $"stillward-text-{Guid.NewGuid():N}.txt");
 		File.WriteAllText(textPath, S(r.Options, "text", "Stillward"), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 		temps.Add(textPath);
-		string font = new string[3] { "msyh.ttc", "simhei.ttf", "arial.ttf" }.Select((string n) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts", n)).FirstOrDefault(File.Exists);
+		string? font = TextFontCatalog.GetFontFilePath(S(r.Options, "fontFamily", TextFontCatalog.DefaultId));
 		string fontPart = ((font == null) ? "" : ("fontfile='" + FP(font) + "':"));
 		string filter = $"drawtext={fontPart}textfile='{FP(textPath)}':x={I(r.Options, "x", 50)}:y={I(r.Options, "y", 50)}:fontsize={I(r.Options, "fontSize", 42)}:fontcolor={DrawTextColor(r.Options)}:borderw=2:bordercolor=black@0.75:enable='between(t,{start},{end})'";
 		int num = 15;
