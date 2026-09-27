@@ -12,6 +12,7 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using WinRT.Interop;
@@ -164,6 +165,28 @@ public sealed class StudioWindow : Window
 		Background = new SolidColorBrush(Color.FromArgb(255, 8, 8, 8))
 	};
 
+	private readonly Canvas textOverlayCanvas = new Canvas
+	{
+		HorizontalAlignment = HorizontalAlignment.Stretch,
+		VerticalAlignment = VerticalAlignment.Stretch
+	};
+
+	private readonly TextBlock textOverlay = new TextBlock
+	{
+		Foreground = new SolidColorBrush(Colors.White),
+		FontFamily = new FontFamily("Microsoft YaHei"),
+		TextWrapping = TextWrapping.NoWrap,
+		Visibility = Visibility.Collapsed
+	};
+
+	private readonly TextBlock[] textOverlayOutline = CreateTextOverlayOutline();
+
+	private static readonly (double X, double Y)[] TextOverlayOutlineOffsets =
+	{
+		(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0),
+		(-1.414, -1.414), (-1.414, 1.414), (1.414, -1.414), (1.414, 1.414)
+	};
+
 	private readonly TextBlock previewPlaceholder = new TextBlock
 	{
 		Text = "暂无预览\n选择视频后显示画面",
@@ -196,15 +219,23 @@ public sealed class StudioWindow : Window
 	private TextBlock trimRangeLabel = Text("选中区间：00:00 – 00:10", 13.0, semibold: true);
 	private TextBox? trimStartBox;
 	private TextBox? trimEndBox;
+	private NumberBox? textXBox;
+	private NumberBox? textYBox;
+	private NumberBox? textFontSizeBox;
 	private MediaPlayer? previewPlayer;
 	private DispatcherTimer? previewTimer;
 	private long previewGeneration;
 	private double previewAspectRatio = 16.0 / 9.0;
+	private uint previewSourceWidth;
+	private uint previewSourceHeight;
 	private double mediaDurationSeconds;
 	private double trimStartSeconds;
 	private double trimEndSeconds = 10.0;
 	private bool updatingTrimControls;
+	private bool updatingTextControls;
 	private bool draggingTrimStart;
+	private uint? textDragPointerId;
+	private Point textDragOffset;
 	private uint? trimPointerId;
 	private bool trimRangeEventsAttached;
 	private bool previewSeekEventAttached;
@@ -251,6 +282,16 @@ public sealed class StudioWindow : Window
 		previewArea.Children.Add(previewViewport);
 		previewArea.SizeChanged += (_, _) => UpdatePreviewViewportSize();
 		root.SizeChanged += (_, _) => UpdatePreviewViewportSize();
+		previewViewport.SizeChanged += (_, _) => UpdateTextPreviewOverlay();
+		foreach (TextBlock outline in textOverlayOutline) textOverlayCanvas.Children.Add(outline);
+		textOverlayCanvas.Children.Add(textOverlay);
+		previewViewport.Children.Add(textOverlayCanvas);
+		ToolTipService.SetToolTip(textOverlay, "拖动文字调整画面位置");
+		textOverlay.PointerPressed += TextOverlayPointerPressed;
+		textOverlay.PointerMoved += TextOverlayPointerMoved;
+		textOverlay.PointerReleased += TextOverlayPointerReleased;
+		textOverlay.PointerCanceled += TextOverlayPointerReleased;
+		textOverlay.PointerCaptureLost += (_, _) => textDragPointerId = null;
 		root.RowDefinitions.Add(new RowDefinition
 		{
 			Height = GridLength.Auto
@@ -464,9 +505,12 @@ public sealed class StudioWindow : Window
 		CancelWaveformLoad();
 		trimStartBox = null;
 		trimEndBox = null;
+		textXBox = null;
+		textYBox = null;
+		textFontSizeBox = null;
 		mediaDurationSeconds = 0.0;
 		trimStartSeconds = 0.0;
-		trimEndSeconds = 10.0;
+		trimEndSeconds = operation == "text" ? 5.0 : 10.0;
 		DetachReusableControls();
 		commandArea.Visibility = Visibility.Visible;
 		(string, string, string, string, string) op = Operations.First(((string Id, string Label, string Glyph, string Description, string Note) x) => x.Id == operation);
@@ -521,7 +565,8 @@ public sealed class StudioWindow : Window
 		if (UsesVideoPreview())
 		{
 			AddSharedVideoPreview();
-			if (operation == "trim") AddTrimPreview();
+			if (operation is "trim" or "text") AddTrimPreview();
+			if (operation == "text") videoPreviewSection.Children.Add(Text("拖动画面中的文字调整位置。预览字号为近似值；导出文字含 2 px 黑色描边，实际效果以成片为准。", 12.0));
 			editable.Children.Add(Card(videoPreviewSection));
 		}
 		settings.Children.Add(Text("处理设置", 18.0, semibold: true));
@@ -706,6 +751,10 @@ public sealed class StudioWindow : Window
 			trimEndBox = box;
 			box.TextChanged += delegate { OnTrimInputChanged(isStart: false); };
 		}
+		else if (key == "text")
+		{
+			box.TextChanged += (_, _) => UpdateTextPreviewOverlay();
+		}
 		(parent ?? settings).Children.Add(box);
 	}
 
@@ -812,6 +861,144 @@ public sealed class StudioWindow : Window
 		previewViewport.Height = Math.Max(1.0, height);
 	}
 
+	private static TextBlock[] CreateTextOverlayOutline()
+	{
+		return Enumerable.Range(0, TextOverlayOutlineOffsets.Length)
+			.Select(_ => new TextBlock
+			{
+				Foreground = new SolidColorBrush(Color.FromArgb(191, 0, 0, 0)),
+				FontFamily = new FontFamily("Microsoft YaHei"),
+				TextWrapping = TextWrapping.NoWrap,
+				IsHitTestVisible = false,
+				Visibility = Visibility.Collapsed
+			})
+			.ToArray();
+	}
+
+	private void HideTextPreviewOverlay()
+	{
+		textOverlay.Visibility = Visibility.Collapsed;
+		foreach (TextBlock outline in textOverlayOutline) outline.Visibility = Visibility.Collapsed;
+		textOverlayCanvas.Visibility = Visibility.Collapsed;
+	}
+
+	private bool TryGetPreviewImageRect(out Rect imageRect, out double scale)
+	{
+		double viewportWidth = previewViewport.ActualWidth;
+		double viewportHeight = previewViewport.ActualHeight;
+		if (previewSourceWidth == 0 || previewSourceHeight == 0 || viewportWidth <= 0.0 || viewportHeight <= 0.0)
+		{
+			imageRect = default;
+			scale = 0.0;
+			return false;
+		}
+
+		scale = Math.Min(viewportWidth / previewSourceWidth, viewportHeight / previewSourceHeight);
+		if (!double.IsFinite(scale) || scale <= 0.0)
+		{
+			imageRect = default;
+			return false;
+		}
+
+		double imageWidth = previewSourceWidth * scale;
+		double imageHeight = previewSourceHeight * scale;
+		imageRect = new Rect((viewportWidth - imageWidth) / 2.0, (viewportHeight - imageHeight) / 2.0, imageWidth, imageHeight);
+		return true;
+	}
+
+	private int TextOption(string key, int fallback)
+	{
+		NumberBox? box = key switch
+		{
+			"x" => textXBox,
+			"y" => textYBox,
+			"fontSize" => textFontSizeBox,
+			_ => null
+		};
+		if (box == null || !double.IsFinite(box.Value) || box.Value < int.MinValue || box.Value > int.MaxValue) return fallback;
+		return (int)box.Value;
+	}
+
+	private void UpdateTextPreviewOverlay(double? playbackSeconds = null)
+	{
+		if (operation != "text" || previewPlayer == null || mediaDurationSeconds <= 0.0 || !values.TryGetValue("text", out Func<object>? getText) || !TryGetPreviewImageRect(out Rect imageRect, out double scale))
+		{
+			HideTextPreviewOverlay();
+			return;
+		}
+		string text = getText()?.ToString() ?? string.Empty;
+		if (text.Length == 0)
+		{
+			HideTextPreviewOverlay();
+			return;
+		}
+
+		double position = playbackSeconds ?? previewPlayer.PlaybackSession.Position.TotalSeconds;
+		if (position < trimStartSeconds || position > trimEndSeconds)
+		{
+			HideTextPreviewOverlay();
+			return;
+		}
+
+		int x = Math.Clamp(TextOption("x", 50), 0, (int)Math.Min((uint)int.MaxValue, previewSourceWidth - 1));
+		int y = Math.Clamp(TextOption("y", 50), 0, (int)Math.Min((uint)int.MaxValue, previewSourceHeight - 1));
+		int fontSize = Math.Max(1, TextOption("fontSize", 42));
+		textOverlay.Text = text;
+		textOverlay.FontSize = Math.Max(1.0, fontSize * scale);
+		double left = imageRect.X + x * scale;
+		double top = imageRect.Y + y * scale;
+		foreach (int index in Enumerable.Range(0, textOverlayOutline.Length))
+		{
+			TextBlock outline = textOverlayOutline[index];
+			(double offsetX, double offsetY) = TextOverlayOutlineOffsets[index];
+			outline.Text = text;
+			outline.FontSize = textOverlay.FontSize;
+			Canvas.SetLeft(outline, left + offsetX * scale);
+			Canvas.SetTop(outline, top + offsetY * scale);
+			outline.Visibility = Visibility.Visible;
+		}
+		Canvas.SetLeft(textOverlay, left);
+		Canvas.SetTop(textOverlay, top);
+		textOverlay.Visibility = Visibility.Visible;
+		textOverlayCanvas.Visibility = Visibility.Visible;
+	}
+
+	private void TextOverlayPointerPressed(object sender, PointerRoutedEventArgs e)
+	{
+		if (operation != "text" || previewSourceWidth == 0 || previewSourceHeight == 0 || textOverlayCanvas.Visibility != Visibility.Visible) return;
+		Point point = e.GetCurrentPoint(textOverlayCanvas).Position;
+		textDragOffset = new Point(point.X - Canvas.GetLeft(textOverlay), point.Y - Canvas.GetTop(textOverlay));
+		textDragPointerId = e.Pointer.PointerId;
+		textOverlay.CapturePointer(e.Pointer);
+		e.Handled = true;
+	}
+
+	private void TextOverlayPointerMoved(object sender, PointerRoutedEventArgs e)
+	{
+		if (textDragPointerId != e.Pointer.PointerId || !TryGetPreviewImageRect(out Rect imageRect, out double scale)) return;
+		Point point = e.GetCurrentPoint(textOverlayCanvas).Position;
+		double maxX = Math.Min(int.MaxValue, previewSourceWidth - 1.0);
+		double maxY = Math.Min(int.MaxValue, previewSourceHeight - 1.0);
+		int x = (int)Math.Round(Math.Clamp((point.X - textDragOffset.X - imageRect.X) / scale, 0.0, maxX));
+		int y = (int)Math.Round(Math.Clamp((point.Y - textDragOffset.Y - imageRect.Y) / scale, 0.0, maxY));
+		updatingTextControls = true;
+		if (textXBox != null) textXBox.Value = x;
+		if (textYBox != null) textYBox.Value = y;
+		updatingTextControls = false;
+		UpdateTextPreviewOverlay();
+		e.Handled = true;
+	}
+
+	private void TextOverlayPointerReleased(object sender, PointerRoutedEventArgs e)
+	{
+		if (textDragPointerId == e.Pointer.PointerId)
+		{
+			textOverlay.ReleasePointerCaptures();
+			textDragPointerId = null;
+			e.Handled = true;
+		}
+	}
+
 	private void AddTrimPreview()
 	{
 		// These controls belong to one page render. Reusing their disconnected WinUI
@@ -836,8 +1023,10 @@ public sealed class StudioWindow : Window
 			{
 				if (!updatingTrimControls && previewPlayer != null && mediaDurationSeconds > 0.0)
 				{
-					previewPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(Math.Clamp(e.NewValue, 0.0, mediaDurationSeconds));
-					UpdatePreviewClock(e.NewValue);
+					double position = Math.Clamp(e.NewValue, 0.0, mediaDurationSeconds);
+					previewPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(position);
+					UpdatePreviewClock(position);
+					UpdateTextPreviewOverlay(position);
 				}
 			};
 			previewSeekEventAttached = true;
@@ -931,6 +1120,7 @@ public sealed class StudioWindow : Window
 		if (trimEndBox != null) trimEndBox.Text = trimEndSeconds.ToString("0.###", CultureInfo.InvariantCulture);
 		updatingTrimControls = false;
 		UpdateTrimRangeLabel();
+		UpdateTextPreviewOverlay();
 	}
 
 	private void UpdateTrimRangeLabel() => trimRangeLabel.Text = $"选中区间：{FormatTime(trimStartSeconds)} – {FormatTime(trimEndSeconds)}   ·   时长 {FormatTime(Math.Max(0.0, trimEndSeconds - trimStartSeconds))}";
@@ -978,51 +1168,76 @@ public sealed class StudioWindow : Window
 						uint videoHeight = player.PlaybackSession.NaturalVideoHeight;
 						if (videoWidth > 0 && videoHeight > 0)
 						{
+							previewSourceWidth = videoWidth;
+							previewSourceHeight = videoHeight;
 							previewAspectRatio = (double)videoWidth / videoHeight;
 							UpdatePreviewViewportSize();
 						}
 						previewHint.Visibility = Visibility.Collapsed;
 						previewPlaceholder.Visibility = Visibility.Collapsed;
 
-						if (operation != "trim" || mediaDurationSeconds <= 0.0) return;
+						if (operation is not ("trim" or "text") || mediaDurationSeconds <= 0.0)
+						{
+							UpdateTextPreviewOverlay();
+							return;
+						}
+					if (operation == "trim")
+					{
 						trimStartSeconds = 0.0;
 						trimEndSeconds = mediaDurationSeconds;
-						trimRangeCanvas.IsHitTestVisible = true;
-						updatingTrimControls = true;
-						previewSeek.Maximum = mediaDurationSeconds;
-						previewSeek.Value = 0.0;
-						previewSeek.IsEnabled = true;
-						if (trimStartBox != null) trimStartBox.Text = "0";
-						if (trimEndBox != null) trimEndBox.Text = mediaDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture);
-						updatingTrimControls = false;
-						UpdatePreviewClock(0.0);
-						UpdateTrimRangeVisual();
-						previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
-						previewTimer.Tick += (_, _) =>
+					}
+					else
+					{
+						double requestedStart = ReadSecondsOr(trimStartBox, 0.0);
+						double requestedEnd = ReadSecondsOr(trimEndBox, Math.Min(5.0, mediaDurationSeconds));
+						trimStartSeconds = Math.Clamp(requestedStart, 0.0, mediaDurationSeconds);
+						trimEndSeconds = Math.Clamp(requestedEnd, 0.0, mediaDurationSeconds);
+						double minGap = Math.Min(0.05, mediaDurationSeconds);
+						if (trimEndSeconds - trimStartSeconds < minGap)
 						{
-							if (generation != previewGeneration || previewPlayer != player || mediaDurationSeconds <= 0.0) return;
-							double position = player.PlaybackSession.Position.TotalSeconds;
-							if (player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && position < trimStartSeconds)
-							{
-								player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
-								position = trimStartSeconds;
-							}
-							if (position >= trimEndSeconds && player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing)
-							{
-								player.Pause();
+							trimEndSeconds = Math.Min(mediaDurationSeconds, trimStartSeconds + minGap);
+							trimStartSeconds = Math.Max(0.0, trimEndSeconds - minGap);
+						}
+					}
+					if (textXBox != null) textXBox.Maximum = Math.Max(0.0, previewSourceWidth - 1.0);
+					if (textYBox != null) textYBox.Maximum = Math.Max(0.0, previewSourceHeight - 1.0);
+					trimRangeCanvas.IsHitTestVisible = true;
+					updatingTrimControls = true;
+					previewSeek.Maximum = mediaDurationSeconds;
+					previewSeek.Value = 0.0;
+					previewSeek.IsEnabled = true;
+					updatingTrimControls = false;
+					SyncTrimBoxes();
+					UpdatePreviewClock(0.0);
+					UpdateTrimRangeVisual();
+					UpdateTextPreviewOverlay(0.0);
+					previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+					previewTimer.Tick += (_, _) =>
+					{
+						if (generation != previewGeneration || previewPlayer != player || mediaDurationSeconds <= 0.0) return;
+						double position = player.PlaybackSession.Position.TotalSeconds;
+						if (operation == "trim" && player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && position < trimStartSeconds)
+						{
+							player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
+							position = trimStartSeconds;
+						}
+						if (operation == "trim" && position >= trimEndSeconds && player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing)
+						{
+							player.Pause();
 								player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
 								position = trimStartSeconds;
 							}
 							updatingTrimControls = true;
 							previewSeek.Value = Math.Clamp(position, 0.0, mediaDurationSeconds);
-							updatingTrimControls = false;
-							UpdatePreviewClock(position);
-						};
+						updatingTrimControls = false;
+						UpdatePreviewClock(position);
+						UpdateTextPreviewOverlay(position);
+					};
 						previewTimer.Start();
 					}
 					catch (Exception ex)
 					{
-						if (operation == "trim") Error("无法读取预览信息：" + ex.Message);
+						if (operation is "trim" or "text") Error("无法读取预览信息：" + ex.Message);
 					}
 				});
 			};
@@ -1063,6 +1278,7 @@ public sealed class StudioWindow : Window
 		previewSeek.Value = position;
 		updatingTrimControls = false;
 		UpdatePreviewClock(position);
+		UpdateTextPreviewOverlay(position);
 	}
 
 	private void UpdatePreviewClock(double position) => previewClock.Text = $"{FormatTime(position)} / {FormatTime(mediaDurationSeconds)}";
@@ -1084,12 +1300,31 @@ public sealed class StudioWindow : Window
 		return double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
 	}
 
+	private static double ReadSecondsOr(TextBox? box, double fallback)
+	{
+		if (box == null || string.IsNullOrWhiteSpace(box.Text)) return fallback;
+		try
+		{
+			double value = ParseSeconds(box.Text.Trim());
+			return double.IsFinite(value) && value >= 0.0 ? value : fallback;
+		}
+		catch
+		{
+			return fallback;
+		}
+	}
+
 	private void StopVideoPreview()
 	{
 		previewGeneration++;
 		previewTimer?.Stop();
 		previewTimer = null;
 		mediaDurationSeconds = 0.0;
+		previewSourceWidth = 0;
+		previewSourceHeight = 0;
+		textDragPointerId = null;
+		HideTextPreviewOverlay();
+		try { textOverlay.ReleasePointerCaptures(); } catch { }
 		try { trimRangeCanvas.ReleasePointerCaptures(); } catch { }
 		trimPointerId = null;
 		if (previewPlayer != null)
@@ -1142,6 +1377,19 @@ public sealed class StudioWindow : Window
 				}
 				return checked((int)n.Value);
 			};
+			if (operation == "text")
+			{
+				switch (f.Key)
+				{
+					case "x": textXBox = n; break;
+					case "y": textYBox = n; break;
+					case "fontSize": textFontSizeBox = n; break;
+				}
+				n.ValueChanged += (_, _) =>
+				{
+					if (!updatingTextControls) UpdateTextPreviewOverlay();
+				};
+			}
 			Grid.SetColumn(n, i);
 			row.Children.Add(n);
 		}
