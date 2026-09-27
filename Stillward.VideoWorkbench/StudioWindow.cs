@@ -209,19 +209,31 @@ public sealed class StudioWindow : Window
 		VerticalAlignment = VerticalAlignment.Stretch
 	};
 
+	private const double TrimThumbWidth = 16.0;
+	private const double TrimThumbHeight = 28.0;
 	private Slider previewSeek = new Slider { Minimum = 0.0, Maximum = 1.0, IsEnabled = false };
-	private TextBlock previewClock = Text("00:00 / 00:00", 12.0);
-	private Canvas trimRangeCanvas = new Canvas { Height = 46.0, MinWidth = 80.0 };
-	private Border trimTrack = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(70, 120, 120, 120)) };
-	private Border trimSelection = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
-	private Microsoft.UI.Xaml.Shapes.Ellipse trimStartThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
-	private Microsoft.UI.Xaml.Shapes.Ellipse trimEndThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
-	private TextBlock trimRangeLabel = Text("选中区间：00:00 – 00:10", 13.0, semibold: true);
+	private TextBlock previewClock = Text("播放位置 00:00.000 / 00:00.000", 12.0);
+	private Canvas trimRangeCanvas = new Canvas { Height = 48.0, MinWidth = 80.0 };
+	private Border trimTrack = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(255, 52, 60, 70)) };
+	private Border trimSelection = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(255, 42, 116, 174)) };
+	private Border trimStartThumb = new Border();
+	private Border trimEndThumb = new Border();
+	private Border trimPlayhead = new Border();
+	private Microsoft.UI.Xaml.Shapes.Ellipse trimPlayheadCap = new Microsoft.UI.Xaml.Shapes.Ellipse();
+	private TextBlock trimRangeLabel = Text("选区 00:00.000 → 00:10.000 · 时长 00:10.000", 12.0, semibold: true);
+	private Border? trimTimelineSurface;
 	private TextBox? trimStartBox;
 	private TextBox? trimEndBox;
 	private NumberBox? textXBox;
 	private NumberBox? textYBox;
 	private NumberBox? textFontSizeBox;
+	private Slider? textFontSizeSlider;
+	private StackPanel? textColorSwatches;
+	private TextBlock? textColorHexLabel;
+	private readonly List<(Border Swatch, Color Color)> textColorSwatchBorders = new List<(Border, Color)>();
+	private Color textColor = Colors.White;
+	private int currentTextFontSize = 42;
+	private bool updatingFontSizeControls;
 	private MediaPlayer? previewPlayer;
 	private DispatcherTimer? previewTimer;
 	private long previewGeneration;
@@ -229,6 +241,7 @@ public sealed class StudioWindow : Window
 	private uint previewSourceWidth;
 	private uint previewSourceHeight;
 	private double mediaDurationSeconds;
+	private double previewPositionSeconds;
 	private double trimStartSeconds;
 	private double trimEndSeconds = 10.0;
 	private bool updatingTrimControls;
@@ -265,6 +278,16 @@ public sealed class StudioWindow : Window
 		("merge", "视频合并", "\ue8f1", "按照素材顺序，将多个视频合并为一个。", "素材会按比例缩放并补边。每个源视频都需要带音轨。"),
 		("text", "添加文字", "\ue8d2", "为指定时间区间添加固定位置的文字。", "坐标从画面左上角开始；中文使用微软雅黑并添加深色描边。"),
 		("erase", "区域处理", "\ue7a7", "对指定矩形区域进行模糊或黑色遮盖。", "仅处理固定区域，不会恢复原本被遮挡的画面内容。")
+	};
+
+	private static readonly (string Name, Color Color)[] TextColorPresets =
+	{
+		("白色", Color.FromArgb(255, 255, 255, 255)),
+		("黄色", Color.FromArgb(255, 255, 214, 64)),
+		("红色", Color.FromArgb(255, 255, 91, 91)),
+		("青色", Color.FromArgb(255, 73, 205, 255)),
+		("绿色", Color.FromArgb(255, 113, 229, 142)),
+		("黑色", Color.FromArgb(255, 20, 20, 20))
 	};
 
 	public StudioWindow()
@@ -508,6 +531,15 @@ public sealed class StudioWindow : Window
 		textXBox = null;
 		textYBox = null;
 		textFontSizeBox = null;
+		textFontSizeSlider = null;
+		textColorSwatches = null;
+		textColorHexLabel = null;
+		textColorSwatchBorders.Clear();
+		if (operation == "text")
+		{
+			textColor = Colors.White;
+			currentTextFontSize = 42;
+		}
 		mediaDurationSeconds = 0.0;
 		trimStartSeconds = 0.0;
 		trimEndSeconds = operation == "text" ? 5.0 : 10.0;
@@ -617,12 +649,13 @@ public sealed class StudioWindow : Window
 		case "text":
 			Input("text", "文字内容", "示例文字");
 			Times("5");
-			Numbers(new(string, string, int)[3]
+			Numbers(new(string, string, int)[2]
 			{
 				("x", "X 坐标", 50),
-				("y", "Y 坐标", 50),
-				("fontSize", "字号", 42)
+				("y", "Y 坐标", 50)
 			});
+			AddTextFontSizeControl();
+			AddTextColorControls();
 			break;
 		case "erase":
 			Choice("mode", "处理方式", new(string, string)[2]
@@ -915,7 +948,8 @@ public sealed class StudioWindow : Window
 			"fontSize" => textFontSizeBox,
 			_ => null
 		};
-		if (box == null || !double.IsFinite(box.Value) || box.Value < int.MinValue || box.Value > int.MaxValue) return fallback;
+		if (box == null || !double.IsFinite(box.Value) || box.Value < int.MinValue || box.Value > int.MaxValue)
+			return key == "fontSize" ? currentTextFontSize : fallback;
 		return (int)box.Value;
 	}
 
@@ -1004,19 +1038,73 @@ public sealed class StudioWindow : Window
 		// These controls belong to one page render. Reusing their disconnected WinUI
 		// peers across several tool switches can throw 0x800F1000.
 		previewSeek = new Slider { Minimum = 0.0, Maximum = 1.0, IsEnabled = false };
-		previewClock = Text("00:00 / 00:00", 12.0);
-		trimRangeCanvas = new Canvas { Height = 46.0, MinWidth = 80.0 };
-		trimTrack = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(70, 120, 120, 120)) };
-		trimSelection = new Border { Height = 6.0, CornerRadius = new CornerRadius(3.0), Background = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
-		trimStartThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
-		trimEndThumb = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 18.0, Height = 28.0, Fill = new SolidColorBrush(Color.FromArgb(255, 0, 120, 212)) };
-		trimRangeLabel = Text("选中区间：00:00 – 00:10", 13.0, semibold: true);
+		previewClock = Text("播放位置 00:00.000 / 00:00.000", 12.0, semibold: true);
+		previewClock.FontFamily = new FontFamily("Segoe UI");
+		previewClock.Foreground = new SolidColorBrush(Color.FromArgb(255, 185, 198, 212));
+		previewClock.TextAlignment = TextAlignment.Right;
+		previewClock.HorizontalAlignment = HorizontalAlignment.Right;
+		trimRangeCanvas = new Canvas
+		{
+			Height = 48.0,
+			MinWidth = 80.0,
+			Background = new SolidColorBrush(Colors.Transparent),
+			HorizontalAlignment = HorizontalAlignment.Stretch
+		};
+		trimTrack = new Border
+		{
+			Height = 6.0,
+			CornerRadius = new CornerRadius(3.0),
+			Background = new SolidColorBrush(Color.FromArgb(255, 50, 58, 68)),
+			IsHitTestVisible = false
+		};
+		trimSelection = new Border
+		{
+			Height = 6.0,
+			CornerRadius = new CornerRadius(3.0),
+			Background = new SolidColorBrush(Color.FromArgb(255, 48, 119, 175)),
+			IsHitTestVisible = false
+		};
+		trimStartThumb = CreateTrimThumb();
+		trimEndThumb = CreateTrimThumb();
+		trimPlayhead = new Border
+		{
+			Width = 2.0,
+			Height = 28.0,
+			CornerRadius = new CornerRadius(1.0),
+			Background = new SolidColorBrush(Color.FromArgb(255, 239, 245, 251)),
+			IsHitTestVisible = false
+		};
+		trimPlayheadCap = new Microsoft.UI.Xaml.Shapes.Ellipse
+		{
+			Width = 8.0,
+			Height = 8.0,
+			Fill = new SolidColorBrush(Color.FromArgb(255, 239, 245, 251)),
+			Stroke = new SolidColorBrush(Color.FromArgb(255, 22, 28, 35)),
+			StrokeThickness = 1.0,
+			IsHitTestVisible = false
+		};
+		trimRangeLabel = Text("选区 00:00.000 → 00:10.000 · 时长 00:10.000", 12.0, semibold: true);
+		trimRangeLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 218, 226, 235));
 		previewSeekEventAttached = false;
 		trimRangeEventsAttached = false;
-		Grid seekRow = new Grid { ColumnSpacing = 8.0, VerticalAlignment = VerticalAlignment.Center };
-		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		Grid timelineHeader = new Grid { ColumnSpacing = 12.0, VerticalAlignment = VerticalAlignment.Center };
+		timelineHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		timelineHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+		TextBlock rangeHeading = Text("时间范围", 14.0, semibold: true);
+		rangeHeading.Foreground = new SolidColorBrush(Color.FromArgb(255, 239, 243, 248));
+		timelineHeader.Children.Add(rangeHeading);
+		Grid.SetColumn(previewClock, 1);
+		timelineHeader.Children.Add(previewClock);
+		Grid seekRow = new Grid { ColumnSpacing = 10.0, VerticalAlignment = VerticalAlignment.Center };
 		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+		seekRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		TextBlock seekLabel = Text("预览", 12.0);
+		seekLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 155, 169, 184));
+		seekRow.Children.Add(seekLabel);
+		Grid.SetColumn(previewSeek, 1);
 		previewSeek.HorizontalAlignment = HorizontalAlignment.Stretch;
+		previewSeek.VerticalAlignment = VerticalAlignment.Center;
+		ToolTipService.SetToolTip(previewSeek, "拖动以定位预览播放位置");
 		if (!previewSeekEventAttached)
 		{
 			previewSeek.ValueChanged += (_, e) =>
@@ -1032,12 +1120,11 @@ public sealed class StudioWindow : Window
 			previewSeekEventAttached = true;
 		}
 		seekRow.Children.Add(previewSeek);
-		Grid.SetColumn(previewClock, 1);
-		seekRow.Children.Add(previewClock);
-		videoPreviewSection.Children.Add(seekRow);
 		trimRangeCanvas.Children.Clear();
 		trimRangeCanvas.Children.Add(trimTrack);
 		trimRangeCanvas.Children.Add(trimSelection);
+		trimRangeCanvas.Children.Add(trimPlayhead);
+		trimRangeCanvas.Children.Add(trimPlayheadCap);
 		trimRangeCanvas.Children.Add(trimStartThumb);
 		trimRangeCanvas.Children.Add(trimEndThumb);
 		if (!trimRangeEventsAttached)
@@ -1047,8 +1134,10 @@ public sealed class StudioWindow : Window
 			{
 				if (mediaDurationSeconds <= 0.0) return;
 				Point p = e.GetCurrentPoint(trimRangeCanvas).Position;
-				double startX = trimStartSeconds / mediaDurationSeconds * Math.Max(1.0, trimRangeCanvas.ActualWidth - 18.0) + 9.0;
-				double endX = trimEndSeconds / mediaDurationSeconds * Math.Max(1.0, trimRangeCanvas.ActualWidth - 18.0) + 9.0;
+				double trackWidth = Math.Max(1.0, trimRangeCanvas.ActualWidth - TrimThumbWidth);
+				double thumbCenter = TrimThumbWidth / 2.0;
+				double startX = thumbCenter + trimStartSeconds / mediaDurationSeconds * trackWidth;
+				double endX = thumbCenter + trimEndSeconds / mediaDurationSeconds * trackWidth;
 				draggingTrimStart = Math.Abs(p.X - startX) <= Math.Abs(p.X - endX);
 				trimPointerId = e.Pointer.PointerId;
 				trimRangeCanvas.CapturePointer(e.Pointer);
@@ -1068,10 +1157,49 @@ public sealed class StudioWindow : Window
 			trimRangeCanvas.PointerCaptureLost += (_, _) => trimPointerId = null;
 			trimRangeEventsAttached = true;
 		}
-		videoPreviewSection.Children.Add(trimRangeCanvas);
+		StackPanel timelineContent = new StackPanel { Spacing = 8.0 };
+		timelineContent.Children.Add(timelineHeader);
+		timelineContent.Children.Add(trimRangeCanvas);
+		timelineContent.Children.Add(seekRow);
+		timelineContent.Children.Add(trimRangeLabel);
+		trimTimelineSurface = new Border
+		{
+			MaxWidth = 760.0,
+			HorizontalAlignment = HorizontalAlignment.Center,
+			Margin = new Thickness(0.0, 4.0, 0.0, 0.0),
+			Padding = new Thickness(16.0, 14.0, 16.0, 14.0),
+			CornerRadius = new CornerRadius(12.0),
+			BorderThickness = new Thickness(1.0),
+			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 52, 61, 72)),
+			Background = new SolidColorBrush(Color.FromArgb(255, 23, 28, 35)),
+			Child = timelineContent
+		};
+		videoPreviewSection.Children.Add(trimTimelineSurface);
 		trimRangeCanvas.IsHitTestVisible = false;
-		videoPreviewSection.Children.Add(trimRangeLabel);
 		UpdateTrimRangeVisual();
+	}
+
+	private static Border CreateTrimThumb()
+	{
+		return new Border
+		{
+			Width = TrimThumbWidth,
+			Height = TrimThumbHeight,
+			CornerRadius = new CornerRadius(6.0),
+			Background = new SolidColorBrush(Color.FromArgb(255, 29, 38, 48)),
+			BorderBrush = new SolidColorBrush(Color.FromArgb(255, 119, 176, 220)),
+			BorderThickness = new Thickness(1.0),
+			IsHitTestVisible = false,
+			Child = new Border
+			{
+				Width = 2.0,
+				Height = 10.0,
+				CornerRadius = new CornerRadius(1.0),
+				Background = new SolidColorBrush(Color.FromArgb(255, 208, 223, 238)),
+				HorizontalAlignment = HorizontalAlignment.Center,
+				VerticalAlignment = VerticalAlignment.Center
+			}
+		};
 	}
 
 	private void ReleaseTrimPointer(uint pointerId)
@@ -1087,7 +1215,7 @@ public sealed class StudioWindow : Window
 	{
 		double duration = mediaDurationSeconds;
 		if (duration <= 0.0) return;
-		double ratio = Math.Clamp((x - 9.0) / Math.Max(1.0, trimRangeCanvas.ActualWidth - 18.0), 0.0, 1.0);
+		double ratio = Math.Clamp((x - TrimThumbWidth / 2.0) / Math.Max(1.0, trimRangeCanvas.ActualWidth - TrimThumbWidth), 0.0, 1.0);
 		double value = ratio * duration;
 		double gap = Math.Min(0.05, duration);
 		if (draggingTrimStart) trimStartSeconds = Math.Min(value, Math.Max(0.0, trimEndSeconds - gap));
@@ -1123,25 +1251,37 @@ public sealed class StudioWindow : Window
 		UpdateTextPreviewOverlay();
 	}
 
-	private void UpdateTrimRangeLabel() => trimRangeLabel.Text = $"选中区间：{FormatTime(trimStartSeconds)} – {FormatTime(trimEndSeconds)}   ·   时长 {FormatTime(Math.Max(0.0, trimEndSeconds - trimStartSeconds))}";
+	private void UpdateTrimRangeLabel() => trimRangeLabel.Text = $"选区  {FormatTimelineTime(trimStartSeconds)}  →  {FormatTimelineTime(trimEndSeconds)}     ·     时长 {FormatTimelineTime(Math.Max(0.0, trimEndSeconds - trimStartSeconds))}";
 
 	private void UpdateTrimRangeVisual()
 	{
 		double width = trimRangeCanvas.ActualWidth;
-		if (width <= 18.0) return;
-		Canvas.SetLeft(trimTrack, 9.0);
-		Canvas.SetTop(trimTrack, 20.0);
-		trimTrack.Width = width - 18.0;
-		trimSelection.Height = 6.0;
-		Canvas.SetTop(trimSelection, 20.0);
-		double startX = (mediaDurationSeconds > 0.0 ? trimStartSeconds / mediaDurationSeconds : 0.0) * (width - 18.0);
-		double endX = (mediaDurationSeconds > 0.0 ? trimEndSeconds / mediaDurationSeconds : 1.0) * (width - 18.0);
-		Canvas.SetLeft(trimSelection, 9.0 + startX);
+		if (width <= TrimThumbWidth) return;
+		double thumbCenter = TrimThumbWidth / 2.0;
+		double trackWidth = width - TrimThumbWidth;
+		double centerY = trimRangeCanvas.Height / 2.0;
+		double trackTop = centerY - trimTrack.Height / 2.0;
+		Canvas.SetLeft(trimTrack, thumbCenter);
+		Canvas.SetTop(trimTrack, trackTop);
+		trimTrack.Width = trackWidth;
+		trimSelection.Height = trimTrack.Height;
+		Canvas.SetTop(trimSelection, trackTop);
+		double startRatio = mediaDurationSeconds > 0.0 ? Math.Clamp(trimStartSeconds / mediaDurationSeconds, 0.0, 1.0) : 0.0;
+		double endRatio = mediaDurationSeconds > 0.0 ? Math.Clamp(trimEndSeconds / mediaDurationSeconds, 0.0, 1.0) : 1.0;
+		double startX = thumbCenter + startRatio * trackWidth;
+		double endX = thumbCenter + endRatio * trackWidth;
+		Canvas.SetLeft(trimSelection, startX);
 		trimSelection.Width = Math.Max(0.0, endX - startX);
-		Canvas.SetLeft(trimStartThumb, startX);
-		Canvas.SetTop(trimStartThumb, 9.0);
-		Canvas.SetLeft(trimEndThumb, endX);
-		Canvas.SetTop(trimEndThumb, 9.0);
+		double thumbTop = centerY - TrimThumbHeight / 2.0;
+		Canvas.SetLeft(trimStartThumb, startX - TrimThumbWidth / 2.0);
+		Canvas.SetTop(trimStartThumb, thumbTop);
+		Canvas.SetLeft(trimEndThumb, endX - TrimThumbWidth / 2.0);
+		Canvas.SetTop(trimEndThumb, thumbTop);
+		double playheadX = thumbCenter + Math.Clamp(previewPositionSeconds / Math.Max(mediaDurationSeconds, 0.001), 0.0, 1.0) * trackWidth;
+		Canvas.SetLeft(trimPlayhead, playheadX - trimPlayhead.Width / 2.0);
+		Canvas.SetTop(trimPlayhead, centerY - trimPlayhead.Height / 2.0);
+		Canvas.SetLeft(trimPlayheadCap, playheadX - trimPlayheadCap.Width / 2.0);
+		Canvas.SetTop(trimPlayheadCap, centerY - TrimThumbHeight / 2.0);
 		UpdateTrimRangeLabel();
 	}
 
@@ -1281,7 +1421,24 @@ public sealed class StudioWindow : Window
 		UpdateTextPreviewOverlay(position);
 	}
 
-	private void UpdatePreviewClock(double position) => previewClock.Text = $"{FormatTime(position)} / {FormatTime(mediaDurationSeconds)}";
+	private void UpdatePreviewClock(double position)
+	{
+		previewPositionSeconds = mediaDurationSeconds > 0.0
+			? Math.Clamp(double.IsFinite(position) ? position : 0.0, 0.0, mediaDurationSeconds)
+			: 0.0;
+		previewClock.Text = $"播放位置 {FormatTimelineTime(previewPositionSeconds)} / {FormatTimelineTime(mediaDurationSeconds)}";
+		if (mediaDurationSeconds > 0.0) UpdateTrimRangeVisual();
+	}
+
+	private static string FormatTimelineTime(double seconds)
+	{
+		if (!double.IsFinite(seconds) || seconds < 0.0) seconds = 0.0;
+		TimeSpan time = TimeSpan.FromSeconds(seconds);
+		return time.TotalHours >= 1.0
+			? $"{(int)time.TotalHours:00}:{time.Minutes:00}:{time.Seconds:00}.{time.Milliseconds:000}"
+			: $"{time.Minutes:00}:{time.Seconds:00}.{time.Milliseconds:000}";
+	}
+
 	private static string FormatTime(double seconds)
 	{
 		if (!double.IsFinite(seconds) || seconds < 0.0) seconds = 0.0;
@@ -1320,6 +1477,7 @@ public sealed class StudioWindow : Window
 		previewTimer?.Stop();
 		previewTimer = null;
 		mediaDurationSeconds = 0.0;
+		previewPositionSeconds = 0.0;
 		previewSourceWidth = 0;
 		previewSourceHeight = 0;
 		textDragPointerId = null;
@@ -1348,7 +1506,7 @@ public sealed class StudioWindow : Window
 		updatingTrimControls = true;
 		previewSeek.Value = 0.0;
 		updatingTrimControls = false;
-		previewClock.Text = "00:00 / 00:00";
+		previewClock.Text = $"播放位置 {FormatTimelineTime(0.0)} / {FormatTimelineTime(0.0)}";
 	}
 
 	private void Numbers((string Key, string Label, int Value)[] fields)
@@ -1394,6 +1552,182 @@ public sealed class StudioWindow : Window
 			row.Children.Add(n);
 		}
 	}
+
+	private void AddTextFontSizeControl()
+	{
+		const int minimum = 8;
+		const int maximum = 192;
+		StackPanel section = new StackPanel { Spacing = 6.0 };
+		Grid heading = new Grid { ColumnSpacing = 12.0 };
+		heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+		heading.Children.Add(Text("字号", 14.0, semibold: true));
+		TextBlock range = Text("8–192 px", 12.0);
+		range.Foreground = new SolidColorBrush(Color.FromArgb(255, 145, 158, 173));
+		Grid.SetColumn(range, 1);
+		heading.Children.Add(range);
+		section.Children.Add(heading);
+
+		Grid row = new Grid { ColumnSpacing = 12.0, VerticalAlignment = VerticalAlignment.Center };
+		row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+		Slider slider = new Slider
+		{
+			Minimum = minimum,
+			Maximum = maximum,
+			Value = currentTextFontSize,
+			StepFrequency = 1.0,
+			HorizontalAlignment = HorizontalAlignment.Stretch,
+			VerticalAlignment = VerticalAlignment.Center
+		};
+		NumberBox numeric = new NumberBox
+		{
+			Header = "像素",
+			Minimum = minimum,
+			Maximum = maximum,
+			Value = currentTextFontSize,
+			SmallChange = 1.0,
+			SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+			Width = 132.0,
+			HorizontalAlignment = HorizontalAlignment.Right
+		};
+		Grid.SetColumn(slider, 0);
+		Grid.SetColumn(numeric, 1);
+		row.Children.Add(slider);
+		row.Children.Add(numeric);
+		section.Children.Add(row);
+		settings.Children.Add(section);
+
+		textFontSizeSlider = slider;
+		textFontSizeBox = numeric;
+		values["fontSize"] = () =>
+		{
+			if (!double.IsFinite(numeric.Value)) throw new ArgumentException("字号应为 8 到 192 之间的整数。");
+			return Math.Clamp((int)Math.Round(numeric.Value), minimum, maximum);
+		};
+		slider.ValueChanged += (_, e) =>
+		{
+			if (updatingFontSizeControls) return;
+			SetTextFontSize((int)Math.Round(e.NewValue));
+		};
+		numeric.ValueChanged += (_, _) =>
+		{
+			if (updatingFontSizeControls || !double.IsFinite(numeric.Value)) return;
+			SetTextFontSize((int)Math.Round(numeric.Value));
+		};
+		SetTextFontSize(currentTextFontSize);
+	}
+
+	private void SetTextFontSize(int value)
+	{
+		currentTextFontSize = Math.Clamp(value, 8, 192);
+		updatingFontSizeControls = true;
+		if (textFontSizeSlider != null) textFontSizeSlider.Value = currentTextFontSize;
+		if (textFontSizeBox != null) textFontSizeBox.Value = currentTextFontSize;
+		updatingFontSizeControls = false;
+		UpdateTextPreviewOverlay();
+	}
+
+	private void AddTextColorControls()
+	{
+		StackPanel section = new StackPanel { Spacing = 8.0 };
+		Grid heading = new Grid { ColumnSpacing = 12.0 };
+		heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+		heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+		heading.Children.Add(Text("文字颜色", 14.0, semibold: true));
+		textColorHexLabel = Text(FormatTextColor(textColor), 12.0);
+		textColorHexLabel.FontFamily = new FontFamily("Segoe UI");
+		textColorHexLabel.Foreground = new SolidColorBrush(Color.FromArgb(255, 160, 174, 189));
+		Grid.SetColumn(textColorHexLabel, 1);
+		heading.Children.Add(textColorHexLabel);
+		section.Children.Add(heading);
+
+		StackPanel choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6.0 };
+		textColorSwatches = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4.0 };
+		foreach ((string name, Color color) in TextColorPresets)
+		{
+			Border swatch = new Border
+			{
+				Width = 24.0,
+				Height = 24.0,
+				CornerRadius = new CornerRadius(12.0),
+				Background = new SolidColorBrush(color)
+			};
+			Button button = new Button
+			{
+				Content = swatch,
+				Width = 36.0,
+				Height = 36.0,
+				Padding = new Thickness(0.0),
+				CornerRadius = new CornerRadius(18.0),
+				Background = new SolidColorBrush(Colors.Transparent),
+				BorderThickness = new Thickness(0.0)
+			};
+			ToolTipService.SetToolTip(button, $"{name} {FormatTextColor(color)}");
+			button.Click += (_, _) => SetTextColor(color);
+			textColorSwatches.Children.Add(button);
+			textColorSwatchBorders.Add((swatch, color));
+		}
+		Button custom = new Button
+		{
+			Content = "自定义…",
+			MinWidth = 84.0,
+			Height = 36.0,
+			Padding = new Thickness(10.0, 0.0, 10.0, 0.0),
+			VerticalAlignment = VerticalAlignment.Center
+		};
+		custom.Click += async (_, _) => await ShowCustomTextColorDialogAsync();
+		choices.Children.Add(textColorSwatches);
+		choices.Children.Add(custom);
+		section.Children.Add(choices);
+		settings.Children.Add(section);
+		values["textColor"] = () => FormatTextColor(textColor);
+		SetTextColor(textColor);
+	}
+
+	private void SetTextColor(Color color)
+	{
+		textColor = Color.FromArgb(byte.MaxValue, color.R, color.G, color.B);
+		textOverlay.Foreground = new SolidColorBrush(textColor);
+		if (textColorHexLabel != null) textColorHexLabel.Text = FormatTextColor(textColor);
+		foreach ((Border swatch, Color preset) in textColorSwatchBorders)
+		{
+			bool selected = preset == textColor;
+			swatch.BorderBrush = new SolidColorBrush(selected
+				? Color.FromArgb(255, 82, 163, 227)
+				: Color.FromArgb(150, 191, 203, 216));
+			swatch.BorderThickness = new Thickness(selected ? 2.0 : 1.0);
+		}
+		UpdateTextPreviewOverlay();
+	}
+
+	private async Task ShowCustomTextColorDialogAsync()
+	{
+		if (root.XamlRoot == null) return;
+		Color previousColor = textColor;
+		ColorPicker picker = new ColorPicker { Color = textColor, IsAlphaEnabled = false };
+		picker.ColorChanged += (_, e) => SetTextColor(e.NewColor);
+		ContentDialog dialog = new ContentDialog
+		{
+			Title = "自定义文字颜色",
+			Content = picker,
+			PrimaryButtonText = "应用",
+			CloseButtonText = "取消",
+			DefaultButton = ContentDialogButton.Primary,
+			XamlRoot = root.XamlRoot
+		};
+		try
+		{
+			if (await dialog.ShowAsync() != ContentDialogResult.Primary) SetTextColor(previousColor);
+		}
+		catch (Exception ex)
+		{
+			SetTextColor(previousColor);
+			Error("无法打开颜色选择器：" + ex.Message);
+		}
+	}
+
+	private static string FormatTextColor(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
 
 	private async Task PickInput(bool audio)
 	{

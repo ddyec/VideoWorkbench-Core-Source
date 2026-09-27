@@ -5,7 +5,7 @@ Native Windows 11 video workbench built with .NET 8 and WinUI 3. The source here
 ## Included
 
 - Native WinUI interface, video preview, aspect ratio layout, two-handle trim selection, and navigation crash fix.
-- Text overlay editor with draggable preview positioning, time-range handles, and synchronized numeric controls. The preview approximates FFmpeg text rendering; the exported video is authoritative for final appearance.
+- Text overlay editor with draggable preview positioning, a bounded timeline with range handles and playback position, synchronized time inputs, size slider, and preset or custom RGB colors. The preview approximates FFmpeg text rendering; the exported video is authoritative for final appearance.
 - FFmpeg command construction for extraction, replacement, trim, merge, text overlay, and region blur/cover.
 - Audio waveform extraction and before/after display for denoising.
 - Source for the optional RNNoise integration, but **no AI model, WASM runtime, Node executable, or AI package**.

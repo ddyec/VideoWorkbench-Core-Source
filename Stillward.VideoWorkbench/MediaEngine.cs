@@ -628,7 +628,7 @@ public sealed class MediaEngine
 		temps.Add(textPath);
 		string font = new string[3] { "msyh.ttc", "simhei.ttf", "arial.ttf" }.Select((string n) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts", n)).FirstOrDefault(File.Exists);
 		string fontPart = ((font == null) ? "" : ("fontfile='" + FP(font) + "':"));
-		string filter = $"drawtext={fontPart}textfile='{FP(textPath)}':x={I(r.Options, "x", 50)}:y={I(r.Options, "y", 50)}:fontsize={I(r.Options, "fontSize", 42)}:fontcolor=white:borderw=2:bordercolor=black@0.75:enable='between(t,{start},{end})'";
+		string filter = $"drawtext={fontPart}textfile='{FP(textPath)}':x={I(r.Options, "x", 50)}:y={I(r.Options, "y", 50)}:fontsize={I(r.Options, "fontSize", 42)}:fontcolor={DrawTextColor(r.Options)}:borderw=2:bordercolor=black@0.75:enable='between(t,{start},{end})'";
 		int num = 15;
 		List<string> list = new List<string>(num);
 		CollectionsMarshal.SetCount(list, num);
@@ -809,6 +809,19 @@ public sealed class MediaEngine
 			return fallback;
 		}
 		return v.GetString() ?? fallback;
+	}
+
+	private static string DrawTextColor(JsonElement options)
+	{
+		string value = S(options, "textColor", "#FFFFFF");
+		if (value.Length != 7 || value[0] != '#') throw new ArgumentException("文字颜色格式无效。");
+		for (int index = 1; index < value.Length; index++)
+		{
+			char digit = value[index];
+			if (!((digit >= '0' && digit <= '9') || (digit >= 'A' && digit <= 'F') || (digit >= 'a' && digit <= 'f')))
+				throw new ArgumentException("文字颜色格式无效。");
+		}
+		return "0x" + value.Substring(1).ToUpperInvariant();
 	}
 
 	private static string FP(string path)
