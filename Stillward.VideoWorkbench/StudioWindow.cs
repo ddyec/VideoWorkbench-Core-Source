@@ -774,10 +774,26 @@ public sealed class StudioWindow : Window
 	private void DetachReusableControls()
 	{
 		FrameworkElement[] elements = new FrameworkElement[10] { heading, description, fileCount, files, secondaryButton, settings, note, outputButton, videoPreviewSection, editable };
-		foreach (FrameworkElement element in elements)
+		// previewArea can be nested in the merge-only responsive Grid. Removing
+		// videoPreviewSection from its card does not detach that descendant, so
+		// explicitly release the shared element before the wrapper is discarded.
+		DetachElementFromParent(previewArea);
+		foreach (FrameworkElement element in elements) DetachElementFromParent(element);
+	}
+
+	private static void DetachElementFromParent(FrameworkElement element)
+	{
+		switch (element.Parent)
 		{
-			if (element.Parent is Panel parent) parent.Children.Remove(element);
-			else if (element.Parent is Border border) border.Child = null;
+			case Panel panel:
+				panel.Children.Remove(element);
+				break;
+			case Border border when ReferenceEquals(border.Child, element):
+				border.Child = null;
+				break;
+			case ContentControl content when ReferenceEquals(content.Content, element):
+				content.Content = null;
+				break;
 		}
 	}
 
@@ -785,17 +801,23 @@ public sealed class StudioWindow : Window
 	{
 		// Exercise the same SelectionChanged path as repeated tool clicks on the UI thread.
 		await Task.Delay(500);
+		bool mergeMediaPreviewOpened = false;
 		for (int pass = 0; pass < 3; pass++)
 		{
 			foreach (object item in navigation.MenuItems)
 			{
 				try { navigation.SelectedItem = item; }
 				catch (Exception ex) { throw new InvalidOperationException($"Navigation pass {pass + 1}, tool {((NavigationViewItem)item).Tag}", ex); }
-				if (((NavigationViewItem)item).Tag is "trim" && samplePath != null)
+				if (samplePath != null && ((NavigationViewItem)item).Tag is ("trim" or "merge"))
 				{
 					inputs.Add(samplePath);
 					RenderFiles();
-					await Task.Delay(250);
+					if (((NavigationViewItem)item).Tag is "merge")
+					{
+						await WaitForMergePreviewOpenAsync();
+						mergeMediaPreviewOpened = true;
+					}
+					else await Task.Delay(250);
 				}
 				await Task.Delay(150);
 			}
@@ -803,6 +825,20 @@ public sealed class StudioWindow : Window
 			catch (Exception ex) { throw new InvalidOperationException($"Navigation pass {pass + 1}, Settings", ex); }
 			await Task.Delay(150);
 		}
+		if (samplePath != null && !mergeMediaPreviewOpened)
+			throw new InvalidOperationException("The navigation check did not open its merge preview sample.");
+	}
+
+	private async Task WaitForMergePreviewOpenAsync()
+	{
+		DateTime deadline = DateTime.UtcNow.AddSeconds(12.0);
+		while (DateTime.UtcNow < deadline)
+		{
+			if (previewSourceWidth > 0 && previewSourceHeight > 0) return;
+			if (previewPlayer == null) throw new InvalidOperationException("The merge preview player was released before opening the sample.");
+			await Task.Delay(100);
+		}
+		throw new TimeoutException("The merge preview sample did not open within 12 seconds.");
 	}
 
 	private void Choice(string key, string label, (string Value, string Label)[] choices, int selected = 0, bool numeric = false)
@@ -905,6 +941,9 @@ public sealed class StudioWindow : Window
 
 	private void AddSharedVideoPreview()
 	{
+		// previewArea is intentionally shared across operations. Detach it from
+		// any previous responsive wrapper before adding it to this page's tree.
+		DetachElementFromParent(previewArea);
 		videoPreviewSection.Children.Add(Text("视频预览", 16.0, semibold: true));
 		if (operation == "merge")
 		{
