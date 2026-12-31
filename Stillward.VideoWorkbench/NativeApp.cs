@@ -1,4 +1,7 @@
+using System.Runtime.Versioning;
 using Microsoft.UI.Xaml;
+
+[assembly: SupportedOSPlatform("windows10.0.19041.0")]
 
 namespace Stillward.VideoWorkbench;
 
@@ -22,9 +25,10 @@ public sealed partial class NativeApp : Application
             File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "navigation-check.log"), "RUNNING");
             try
             {
-                string? samplePath = Environment.GetEnvironmentVariable("VIDEOWORKBENCH_NAV_SAMPLE");
-                await window.RunNavigationCheckAsync(samplePath != null && File.Exists(samplePath) ? samplePath : null);
-                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "navigation-check.log"), "PASS: 3 cycles through every tool and Settings" + (samplePath != null ? " with media" : ""));
+                string? envSample = Environment.GetEnvironmentVariable("VIDEOWORKBENCH_NAV_SAMPLE");
+                string? resolvedSample = envSample != null && File.Exists(envSample) ? envSample : null;
+                await window.RunNavigationCheckAsync(resolvedSample);
+                File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "navigation-check.log"), "PASS: 3 cycles through every tool and Settings" + (resolvedSample != null ? " with media" : ""));
             }
             catch (Exception ex)
             {

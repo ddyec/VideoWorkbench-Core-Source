@@ -11,6 +11,7 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationIcon>app.ico</ApplicationIcon>
@@ -22,14 +23,12 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Stillward.VideoWorkbench\NativeApp.cs" />
-    <Compile Include="Stillward.VideoWorkbench\StudioWindow.cs" />
-    <Compile Include="Stillward.VideoWorkbench\MediaEngine.cs" />
-    <Compile Include="Stillward.VideoWorkbench\TextFontCatalog.cs" />
-    <Compile Include="Stillward.VideoWorkbench\JobRequest.cs" />
-    <Compile Include="Stillward.VideoWorkbench\JobProgress.cs" />
-    <Compile Include="Stillward.VideoWorkbench\JobResult.cs" />
     <Compile Include="Stillward.VideoWorkbench\JsonOptions.cs" />
-    <Compile Include="--z__ReadOnlyArray.cs" />
+    <Compile Include="Stillward.VideoWorkbench\TextFontCatalog.cs" />
+    <Compile Include="Stillward.VideoWorkbench\Core\**\*.cs" />
+    <Compile Include="Stillward.VideoWorkbench\Engine\**\*.cs" />
+    <Compile Include="Stillward.VideoWorkbench\Controls\**\*.cs" />
+    <Compile Include="Stillward.VideoWorkbench\UI\**\*.cs" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="app.ico" CopyToOutputDirectory="PreserveNewest" />
