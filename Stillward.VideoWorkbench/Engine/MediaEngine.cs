@@ -56,13 +56,17 @@ public sealed class MediaEngine
             Progress?.Invoke(p);
         }
 
-        long inputBytes = request.Inputs
-            .Where(File.Exists)
-            .Sum(p => new FileInfo(p).Length);
+        long inputBytes = 0;
 
         try
         {
             Validate(request);
+            inputBytes = request.Inputs
+                .Where(File.Exists)
+                .Sum(p =>
+                {
+                    try { return new FileInfo(p).Length; } catch { return 0L; }
+                });
             Emit(new JobProgress(2, "准备本地引擎", "正在检测媒体元数据与可用编码器", "prepare"));
 
             // Probe all input files in parallel for accurate progress, silent-track handling, and bitrate math.
@@ -70,10 +74,11 @@ public sealed class MediaEngine
                 .Select(async p =>
                 {
                     try { return await MediaProbeService.ProbeAsync(p, token).ConfigureAwait(false); }
-                    catch { return null; }
+                    catch (Exception) when (!token.IsCancellationRequested) { return null; }
                 })
                 .ToArray();
             MediaInfo?[] probedInputs = await Task.WhenAll(probeTasks).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
 
             // Handle multi-segment individual export
             if (request.Operation == "trim" &&
@@ -89,11 +94,13 @@ public sealed class MediaEngine
             {
                 string denoiseEngine = FfmpegCommandBuilder.GetString(request.Options, "denoiseEngine", "auto").ToLowerInvariant();
                 bool rnnoiseReady = ToolLocator.IsRnnoiseAvailable(out _);
+                string outExt = Path.GetExtension(request.Output).ToLowerInvariant();
+                bool rnnoiseExtSupported = outExt is ".mp4" or ".m4a" or ".wav" or ".mp3";
                 if (denoiseEngine == "rnnoise" && !rnnoiseReady)
                 {
                     throw new FileNotFoundException("未检测到本地 RNNoise 组件（tools\\rnnoise）。请改用“FFmpeg 频谱降噪”或安装 RNNoise 运行时。");
                 }
-                if ((denoiseEngine == "rnnoise" || denoiseEngine == "auto") && rnnoiseReady)
+                if (rnnoiseReady && (denoiseEngine == "rnnoise" || (denoiseEngine == "auto" && rnnoiseExtSupported)))
                 {
                     await RunRnnoiseAsync(request, temps, Emit, token).ConfigureAwait(false);
                     long outBytes = File.Exists(request.Output) ? new FileInfo(request.Output).Length : 0;
@@ -190,78 +197,105 @@ public sealed class MediaEngine
         string tempOutput = Path.Combine(outputDir, $"stillward-tmp-{Guid.NewGuid():N}{ext}");
         temps.Add(tempOutput);
 
-        BuiltFfmpegPlan plan = FfmpegCommandBuilder.Build(request, planOutputPath(outputFull, tempOutput, request), probedInputs, encoder, temps);
-        string effectiveOutput = plan.WritesSingleOutputFile ? tempOutput : outputFull;
+        bool isIntervalSnapshot = request.Operation == "snapshot" &&
+            string.Equals(FfmpegCommandBuilder.GetString(request.Options, "snapshotMode", "single"), "interval", StringComparison.OrdinalIgnoreCase);
+
+        string? intervalTempDir = null;
+        string planOutput = tempOutput;
+        if (isIntervalSnapshot)
+        {
+            intervalTempDir = Path.Combine(outputDir, $"stillward-frames-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(intervalTempDir);
+            string effExt = string.IsNullOrEmpty(ext) ? ".jpg" : ext;
+            planOutput = Path.Combine(intervalTempDir, Path.GetFileNameWithoutExtension(outputFull) + effExt);
+        }
+
+        BuiltFfmpegPlan plan = FfmpegCommandBuilder.Build(request, planOutput, probedInputs, encoder, temps);
+        string effectiveOutput = plan.WritesSingleOutputFile ? tempOutput : planOutput;
 
         emit(new JobProgress(5, OperationTitle(request.Operation), $"编码引擎：{plan.EncoderLabel}", "process"));
 
         try
         {
-            await RunFfmpegProcessAsync(plan, request.Operation, emit, token).ConfigureAwait(false);
-        }
-        catch (Exception) when (plan.UsedHardwareEncoder && !token.IsCancellationRequested)
-        {
-            // Automatic fallback to CPU encoder if hardware encoder fails on exotic color spaces or driver limits.
-            TryDeleteFile(tempOutput);
-            VideoEncoderCapability cpuFallback = encoder.Family == "hevc"
-                ? HardwareEncoderDetector.CpuHevc
-                : HardwareEncoderDetector.CpuH264;
-            emit(new JobProgress(8, OperationTitle(request.Operation), "硬件加速不兼容当前素材，已自动回退 CPU 编码", "process"));
-            plan = FfmpegCommandBuilder.Build(request, effectiveOutput, probedInputs, cpuFallback, temps);
-            await RunFfmpegProcessAsync(plan, request.Operation, emit, token).ConfigureAwait(false);
-        }
-
-        token.ThrowIfCancellationRequested();
-
-        List<string> outputs = new List<string>();
-        long outBytes = 0;
-
-        if (plan.WritesSingleOutputFile)
-        {
-            if (!File.Exists(tempOutput) || new FileInfo(tempOutput).Length == 0)
+            try
             {
-                throw new InvalidOperationException("未生成有效的输出文件。");
+                await RunFfmpegProcessAsync(plan, request.Operation, emit, token).ConfigureAwait(false);
             }
-            File.Move(tempOutput, outputFull, overwrite: true);
-            outputs.Add(outputFull);
-            outBytes = new FileInfo(outputFull).Length;
-        }
-        else
-        {
-            // Interval frame extraction creates multiple files matching stem_0001.ext
-            string stem = Path.GetFileNameWithoutExtension(outputFull);
-            string pattern = $"{stem}_*{ext}";
-            outputs.AddRange(Directory.GetFiles(outputDir, pattern).OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
-            outBytes = outputs.Sum(f => new FileInfo(f).Length);
-            if (outputs.Count == 0)
+            catch (Exception) when (plan.UsedHardwareEncoder && !token.IsCancellationRequested)
             {
-                throw new InvalidOperationException("未提取到任何视频帧图像。");
+                // Automatic fallback to CPU encoder if hardware encoder fails on exotic color spaces or driver limits.
+                TryDeleteFile(tempOutput);
+                VideoEncoderCapability cpuFallback = encoder.Family == "hevc"
+                    ? HardwareEncoderDetector.CpuHevc
+                    : HardwareEncoderDetector.CpuH264;
+                emit(new JobProgress(8, OperationTitle(request.Operation), "硬件加速不兼容当前素材，已自动回退 CPU 编码", "process"));
+                plan = FfmpegCommandBuilder.Build(request, effectiveOutput, probedInputs, cpuFallback, temps);
+                await RunFfmpegProcessAsync(plan, request.Operation, emit, token).ConfigureAwait(false);
             }
-        }
 
-        emit(new JobProgress(100, "处理完成", $"已完成 · 耗时 {sw.Elapsed.TotalSeconds:0.1} 秒", "done"));
-        string detail = plan.WritesSingleOutputFile
-            ? $"引擎：{plan.EncoderLabel} · 耗时 {sw.Elapsed.TotalSeconds:0.1} 秒"
-            : $"共导出 {outputs.Count} 张图片 · 耗时 {sw.Elapsed.TotalSeconds:0.1} 秒";
+            token.ThrowIfCancellationRequested();
 
-        return new JobResult(
-            true,
-            "处理完成",
-            detail,
-            outputs[0],
-            outputs,
-            sw.Elapsed.TotalSeconds,
-            inputBytes,
-            outBytes);
+            List<string> outputs = new List<string>();
+            long outBytes = 0;
 
-        static string planOutputPath(string finalOut, string tmpOut, JobRequest req)
-        {
-            if (req.Operation == "snapshot" &&
-                string.Equals(FfmpegCommandBuilder.GetString(req.Options, "snapshotMode", "single"), "interval", StringComparison.OrdinalIgnoreCase))
+            if (plan.WritesSingleOutputFile)
             {
-                return finalOut;
+                if (!File.Exists(tempOutput) || new FileInfo(tempOutput).Length == 0)
+                {
+                    throw new InvalidOperationException("未生成有效的输出文件。");
+                }
+                File.Move(tempOutput, outputFull, overwrite: true);
+                outputs.Add(outputFull);
+                outBytes = new FileInfo(outputFull).Length;
             }
-            return tmpOut;
+            else if (intervalTempDir != null)
+            {
+                string[] generated = Directory.GetFiles(intervalTempDir).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+                if (generated.Length == 0)
+                {
+                    throw new InvalidOperationException("未提取到任何视频帧图像。");
+                }
+                foreach (string srcFrame in generated)
+                {
+                    string dstFrame = Path.Combine(outputDir, Path.GetFileName(srcFrame));
+                    File.Move(srcFrame, dstFrame, overwrite: true);
+                    outputs.Add(dstFrame);
+                    outBytes += new FileInfo(dstFrame).Length;
+                }
+            }
+            else
+            {
+                string stem = Path.GetFileNameWithoutExtension(outputFull);
+                string effExt = string.IsNullOrEmpty(ext) ? ".jpg" : ext;
+                outputs.AddRange(Directory.GetFiles(outputDir, $"{stem}_*{effExt}").OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
+                outBytes = outputs.Sum(f => new FileInfo(f).Length);
+                if (outputs.Count == 0)
+                {
+                    throw new InvalidOperationException("未提取到任何视频帧图像。");
+                }
+            }
+
+            emit(new JobProgress(100, "处理完成", $"已完成 · 耗时 {sw.Elapsed.TotalSeconds:0.1} 秒", "done"));
+            string detail = plan.WritesSingleOutputFile
+                ? $"引擎：{plan.EncoderLabel} · 耗时 {sw.Elapsed.TotalSeconds:0.1} 秒"
+                : $"共导出 {outputs.Count} 张图片 · 耗时 {sw.Elapsed.TotalSeconds:0.1} 秒";
+
+            return new JobResult(
+                true,
+                "处理完成",
+                detail,
+                outputs[0],
+                outputs,
+                sw.Elapsed.TotalSeconds,
+                inputBytes,
+                outBytes);
+        }
+        finally
+        {
+            if (intervalTempDir != null)
+            {
+                try { if (Directory.Exists(intervalTempDir)) Directory.Delete(intervalTempDir, recursive: true); } catch { }
+            }
         }
     }
 
@@ -279,6 +313,14 @@ public sealed class MediaEngine
         {
             throw new ArgumentException("请至少添加一个截取片段。");
         }
+        for (int i = 0; i < segments.Count; i++)
+        {
+            if (!double.IsFinite(segments[i].StartSeconds) || !double.IsFinite(segments[i].EndSeconds) ||
+                segments[i].StartSeconds < 0.0 || segments[i].EndSeconds <= segments[i].StartSeconds)
+            {
+                throw new ArgumentException($"第 {i + 1} 个片段的时间区间无效（结束时间必须大于开始时间且不能为负）。");
+            }
+        }
 
         IReadOnlyList<VideoEncoderCapability> availableEncoders = await HardwareEncoderDetector.GetAvailableEncodersAsync().ConfigureAwait(false);
         string requestedEncoder = FfmpegCommandBuilder.GetString(request.Options, "encoder", AppSettingsStore.Current.PreferredEncoderId);
@@ -286,6 +328,7 @@ public sealed class MediaEngine
         bool copyMode = FfmpegCommandBuilder.GetBool(request.Options, "splitCopyMode", false);
         string quality = FfmpegCommandBuilder.GetString(request.Options, "quality", AppSettingsStore.Current.DefaultQualityPreset);
 
+        string inputFull = Path.GetFullPath(request.Inputs[0]);
         string baseOut = Path.GetFullPath(request.Output);
         string dir = Path.GetDirectoryName(baseOut) ?? AppContext.BaseDirectory;
         Directory.CreateDirectory(dir);
@@ -302,6 +345,10 @@ public sealed class MediaEngine
             TrimSegmentItem seg = segments[i];
             string safeLabel = string.IsNullOrWhiteSpace(seg.Label) ? $"part{i + 1:00}" : OutputPathHelper.SanitizeFileName(seg.Label);
             string segOut = Path.Combine(dir, $"{stem}-{i + 1:00}-{safeLabel}{ext}");
+            if (string.Equals(Path.GetFullPath(segOut), inputFull, StringComparison.OrdinalIgnoreCase))
+            {
+                segOut = Path.Combine(dir, $"{stem}-{i + 1:00}-{safeLabel}-clip{ext}");
+            }
             string tmpOut = Path.Combine(dir, $"stillward-seg-{Guid.NewGuid():N}{ext}");
             temps.Add(tmpOut);
 
@@ -316,7 +363,7 @@ public sealed class MediaEngine
             BuiltFfmpegPlan plan = FfmpegCommandBuilder.Build(segReq, tmpOut, probedInputs, encoder, temps);
 
             int segIndex = i;
-            await RunFfmpegProcessAsync(plan, "trim", p =>
+            Action<JobProgress> segEmit = p =>
             {
                 int overall = Math.Clamp((int)Math.Round(((segIndex + p.Percent / 100.0) / segments.Count) * 100.0), 1, 99);
                 emit(new JobProgress(
@@ -327,8 +374,25 @@ public sealed class MediaEngine
                     p.SpeedRatio,
                     p.Fps,
                     p.EtaSeconds));
-            }, token).ConfigureAwait(false);
+            };
 
+            try
+            {
+                await RunFfmpegProcessAsync(plan, "trim", segEmit, token).ConfigureAwait(false);
+            }
+            catch (Exception) when (plan.UsedHardwareEncoder && !token.IsCancellationRequested)
+            {
+                TryDeleteFile(tmpOut);
+                encoder = HardwareEncoderDetector.CpuH264;
+                emit(new JobProgress(Math.Max(1, segIndex * 100 / segments.Count), $"多段导出 ({segIndex + 1}/{segments.Count})", "硬件加速不兼容当前素材，已自动回退 CPU 编码", "process"));
+                plan = FfmpegCommandBuilder.Build(segReq, tmpOut, probedInputs, encoder, temps);
+                await RunFfmpegProcessAsync(plan, "trim", segEmit, token).ConfigureAwait(false);
+            }
+
+            if (!File.Exists(tmpOut) || new FileInfo(tmpOut).Length == 0)
+            {
+                throw new InvalidOperationException($"第 {i + 1} 个片段未生成有效输出文件。");
+            }
             File.Move(tmpOut, segOut, overwrite: true);
             produced.Add(segOut);
             totalOutBytes += new FileInfo(segOut).Length;
@@ -468,14 +532,14 @@ public sealed class MediaEngine
                     }
                     break;
                 case "fps":
-                    if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedFps) && parsedFps > 0)
+                    if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedFps) && double.IsFinite(parsedFps) && parsedFps > 0)
                     {
                         fps = parsedFps;
                     }
                     break;
                 case "speed":
                     string cleanedSpeed = val.TrimEnd('x', 'X');
-                    if (double.TryParse(cleanedSpeed, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedSpeed) && parsedSpeed > 0.001)
+                    if (double.TryParse(cleanedSpeed, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedSpeed) && double.IsFinite(parsedSpeed) && parsedSpeed > 0.001)
                     {
                         speed = parsedSpeed;
                     }
@@ -498,7 +562,8 @@ public sealed class MediaEngine
                     }
                     else if (expectedDurationSeconds > 0.05 && outTimeSec.HasValue)
                     {
-                        percent = Math.Clamp((int)Math.Round(outTimeSec.Value / expectedDurationSeconds * 100.0), 1, 98);
+                        double rawPct = outTimeSec.Value / expectedDurationSeconds * 100.0;
+                        percent = double.IsFinite(rawPct) ? (int)Math.Round(Math.Clamp(rawPct, 1.0, 98.0)) : 50;
                         if (speed.HasValue && speed.Value > 0.01)
                         {
                             eta = Math.Max(0.0, (expectedDurationSeconds - outTimeSec.Value) / speed.Value);
@@ -527,6 +592,8 @@ public sealed class MediaEngine
     private async Task RunRnnoiseAsync(JobRequest request, List<string> temps, Action<JobProgress> emit, CancellationToken token)
     {
         string output = Path.GetFullPath(request.Output);
+        string outputDir = Path.GetDirectoryName(output) ?? AppContext.BaseDirectory;
+        Directory.CreateDirectory(outputDir);
         string extension = Path.GetExtension(output).ToLowerInvariant();
         if (extension is not (".mp4" or ".m4a" or ".wav" or ".mp3"))
         {
@@ -538,6 +605,9 @@ public sealed class MediaEngine
         {
             preset = "balanced";
         }
+        bool highpass = FfmpegCommandBuilder.GetBool(request.Options, "highpass", true);
+        bool loudnorm = FfmpegCommandBuilder.GetBool(request.Options, "loudnorm", true);
+        bool voiceEnhance = FfmpegCommandBuilder.GetBool(request.Options, "voiceEnhance", false);
 
         if (!ToolLocator.IsRnnoiseAvailable(out string runtime))
         {
@@ -549,7 +619,7 @@ public sealed class MediaEngine
         string id = Guid.NewGuid().ToString("N");
         string pcm = Path.Combine(Path.GetTempPath(), $"stillward-{id}-source.pcm");
         string cleaned = Path.Combine(Path.GetTempPath(), $"stillward-{id}-clean.pcm");
-        string encoded = Path.Combine(Path.GetDirectoryName(output) ?? AppContext.BaseDirectory, $"stillward-tmp-{id}{extension}");
+        string encoded = Path.Combine(outputDir, $"stillward-tmp-{id}{extension}");
         temps.AddRange(new[] { pcm, cleaned, encoded });
 
         string ffmpeg = ToolLocator.FindFfmpeg();
@@ -594,11 +664,20 @@ public sealed class MediaEngine
         args.AddRange(new[] { "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", cleaned });
         if (extension == ".mp4")
         {
-            args.AddRange(new[] { "-map", "0:v:0?", "-map", "1:a:0", "-map_metadata", "0", "-c:v", "copy" });
+            args.AddRange(new[] { "-map", "0:V:0?", "-map", "1:a:0", "-map_metadata", "0", "-c:v", "copy" });
         }
         else
         {
             args.AddRange(new[] { "-map", "0:a:0", "-vn" });
+        }
+
+        List<string> postFilters = new List<string>();
+        if (highpass) postFilters.Add("highpass=f=85");
+        if (voiceEnhance) postFilters.Add("acompressor=threshold=-20dB:ratio=3:attack=5:release=80:makeup=2");
+        if (loudnorm) postFilters.Add("loudnorm=I=-16:TP=-1.5:LRA=11");
+        if (postFilters.Count > 0)
+        {
+            args.AddRange(new[] { "-af", string.Join(',', postFilters) });
         }
 
         args.AddRange(extension switch
@@ -611,6 +690,10 @@ public sealed class MediaEngine
 
         await RunSimpleChildAsync(ffmpeg, args, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
+        if (!File.Exists(encoded) || new FileInfo(encoded).Length == 0)
+        {
+            throw new InvalidOperationException("AI 降噪未生成有效输出文件。");
+        }
         File.Move(encoded, output, overwrite: true);
     }
 
@@ -659,7 +742,18 @@ public sealed class MediaEngine
         }
         finally
         {
-            try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+            try
+            {
+                if (!child.HasExited)
+                {
+                    child.Kill(entireProcessTree: true);
+                    using CancellationTokenSource waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await child.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+            }
             activeProcess = null;
         }
     }

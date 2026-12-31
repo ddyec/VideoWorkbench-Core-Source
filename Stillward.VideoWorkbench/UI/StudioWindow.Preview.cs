@@ -146,11 +146,14 @@ public sealed partial class StudioWindow
     private bool updatingEraseBoxes;
 
     private MediaPlayer? previewPlayer;
+    private MediaSource? previewMediaSource;
     private IRandomAccessStream? previewRandomAccessStream;
     private FileStream? previewFileStream;
     private string? previewSourcePath;
     private DispatcherTimer? previewTimer;
     private long previewGeneration;
+    private double lastSyncedSnapshotPosition = double.NaN;
+    private DateTime lastTrimLoopSeekUtc = DateTime.MinValue;
     private double previewAspectRatio = 16.0 / 9.0;
     private uint previewSourceWidth;
     private uint previewSourceHeight;
@@ -313,20 +316,23 @@ public sealed partial class StudioWindow
 
     private void QuickCaptureCurrentFrame()
     {
-        if (inputs.Count == 0 || !File.Exists(inputs[0]) || IsAudioPath(inputs[0]))
+        string? targetPath = operation == "merge" && selectedMergePreviewIndex >= 0 && selectedMergePreviewIndex < inputs.Count
+            ? inputs[selectedMergePreviewIndex]
+            : (inputs.Count > 0 ? inputs[0] : null);
+        if (string.IsNullOrWhiteSpace(targetPath) || !File.Exists(targetPath) || IsAudioPath(targetPath))
         {
             ShowNotice("无法截帧", "请先选择一个包含视频画面的素材。", InfoBarSeverity.Warning);
             return;
         }
-        double ts = previewPlayer?.PlaybackSession.Position.TotalSeconds ?? previewPositionSeconds;
-        string outPath = OutputPathHelper.SuggestOutputPath(inputs[0], "snapshot", ".png");
+        double ts = Math.Max(0.0, previewPlayer?.PlaybackSession.Position.TotalSeconds ?? previewPositionSeconds);
+        string outPath = OutputPathHelper.SuggestOutputPath(targetPath, "snapshot", ".png", GetReservedOutputPaths());
         Dictionary<string, object> opts = new Dictionary<string, object>
         {
             ["snapshotMode"] = "single",
             ["timestamp"] = ts,
             ["imageFormat"] = "png"
         };
-        JobRequest req = new JobRequest("snapshot", new List<string> { inputs[0] }, null, outPath, System.Text.Json.JsonSerializer.SerializeToElement(opts, JsonOptions.Default));
+        JobRequest req = new JobRequest("snapshot", new List<string> { targetPath }, null, outPath, System.Text.Json.JsonSerializer.SerializeToElement(opts, JsonOptions.Default));
         queueManager.Enqueue("快速截帧", req);
     }
 
@@ -526,7 +532,10 @@ public sealed partial class StudioWindow
                     mergeMetadataTasks[path] = task;
                 }
                 metadata = await task;
-                mergeMetadataCache[path] = metadata;
+                if (metadata != "无法读取视频信息")
+                {
+                    mergeMetadataCache[path] = metadata;
+                }
                 mergeMetadataTasks.Remove(path);
             }
         }
@@ -643,7 +652,7 @@ public sealed partial class StudioWindow
         }
 
         double position = playbackSeconds ?? previewPlayer.PlaybackSession.Position.TotalSeconds;
-        if (position < layer.StartSeconds || position > layer.EndSeconds)
+        if (!textDragPointerId.HasValue && (position < layer.StartSeconds || position > layer.EndSeconds))
         {
             HideTextPreviewOverlay();
             return;
@@ -761,6 +770,7 @@ public sealed partial class StudioWindow
         if (operation == "erase" && eraseRegions.Count > 0)
         {
             visualBoxOverlay.LockedAspectRatio = null;
+            visualBoxOverlay.EvenDimensionsOnly = false;
             visualBoxOverlay.UpdateGeometry(imageRect, scale, (int)previewSourceWidth, (int)previewSourceHeight);
             List<VisualBoxModel> models = new List<VisualBoxModel>(eraseRegions.Count);
             for (int i = 0; i < eraseRegions.Count; i++)
@@ -787,6 +797,7 @@ public sealed partial class StudioWindow
         else if (operation == "transform" && cropEnabled)
         {
             visualBoxOverlay.LockedAspectRatio = cropAspectLock;
+            visualBoxOverlay.EvenDimensionsOnly = true;
             visualBoxOverlay.UpdateGeometry(imageRect, scale, (int)previewSourceWidth, (int)previewSourceHeight);
             visualBoxOverlay.SetBoxes(new[]
             {
@@ -834,6 +845,7 @@ public sealed partial class StudioWindow
                     if (eraseHBox != null) eraseHBox.Value = height;
                     updatingEraseBoxes = false;
                 }
+                RefreshEraseRegionListLabelsOnly();
             }
         }
         else if (operation == "transform" && boxId == "crop")
@@ -960,7 +972,17 @@ public sealed partial class StudioWindow
             double thumbCenter = TrimThumbWidth / 2.0;
             double startX = thumbCenter + trimStartSeconds / mediaDurationSeconds * trackWidth;
             double endX = thumbCenter + trimEndSeconds / mediaDurationSeconds * trackWidth;
-            draggingTrimStart = Math.Abs(p.X - startX) <= Math.Abs(p.X - endX);
+            if (Math.Abs(endX - startX) < 4.0)
+            {
+                double mid = (startX + endX) / 2.0;
+                if (trimStartSeconds <= 0.01) draggingTrimStart = false;
+                else if (trimEndSeconds >= mediaDurationSeconds - 0.01) draggingTrimStart = true;
+                else draggingTrimStart = p.X < mid;
+            }
+            else
+            {
+                draggingTrimStart = Math.Abs(p.X - startX) <= Math.Abs(p.X - endX);
+            }
             trimPointerId = e.Pointer.PointerId;
             trimRangeCanvas.CapturePointer(e.Pointer);
             UpdateTrimAtX(p.X);
@@ -1039,6 +1061,8 @@ public sealed partial class StudioWindow
     {
         int columns = grid.ActualWidth >= 680.0 ? 2 : 1;
         int rows = columns == 2 ? 1 : 2;
+        if (grid.Tag is ValueTuple<int, int> prev && prev.Item1 == columns && prev.Item2 == rows) return;
+        grid.Tag = (columns, rows);
         grid.ColumnDefinitions.Clear();
         grid.RowDefinitions.Clear();
         if (columns == 2)
@@ -1104,17 +1128,32 @@ public sealed partial class StudioWindow
 
     private void OnTrimInputChanged(bool isStart)
     {
-        if (updatingTrimControls || mediaDurationSeconds <= 0.0) return;
+        if (updatingTrimControls) return;
         TextBox? box = isStart ? trimStartBox : trimEndBox;
         if (box == null) return;
         double raw;
         try { raw = FfmpegCommandBuilder.ParseTimeSeconds(box.Text); }
         catch { return; }
 
-        double value = Math.Clamp(raw, 0.0, mediaDurationSeconds);
-        double gap = Math.Min(0.05, mediaDurationSeconds);
-        if (isStart) trimStartSeconds = Math.Min(value, Math.Max(0.0, trimEndSeconds - gap));
-        else trimEndSeconds = Math.Max(value, Math.Min(mediaDurationSeconds, trimStartSeconds + gap));
+        double effectiveDuration = mediaDurationSeconds;
+        if (effectiveDuration <= 0.0 && inputs.Count > 0 && probedMediaCache.TryGetValue(inputs[0], out MediaInfo? probed) && probed.DurationSeconds > 0.0)
+        {
+            effectiveDuration = probed.DurationSeconds;
+        }
+
+        if (effectiveDuration > 0.0)
+        {
+            double value = Math.Clamp(raw, 0.0, effectiveDuration);
+            double gap = Math.Min(0.05, effectiveDuration);
+            if (isStart) trimStartSeconds = Math.Min(value, Math.Max(0.0, trimEndSeconds - gap));
+            else trimEndSeconds = Math.Max(value, Math.Min(effectiveDuration, trimStartSeconds + gap));
+        }
+        else
+        {
+            if (isStart) trimStartSeconds = Math.Max(0.0, raw);
+            else trimEndSeconds = Math.Max(trimStartSeconds + 0.05, raw);
+        }
+
         UpdateTrimRangeVisual();
         PushTimelineToActiveItem();
         UpdateTextPreviewOverlay();
@@ -1211,6 +1250,14 @@ public sealed partial class StudioWindow
                         mediaDurationSeconds = Math.Max(0.0, player.PlaybackSession.NaturalDuration.TotalSeconds);
                         uint videoWidth = player.PlaybackSession.NaturalVideoWidth;
                         uint videoHeight = player.PlaybackSession.NaturalVideoHeight;
+                        if (probedMediaCache.TryGetValue(path, out MediaInfo? probed) &&
+                            probed.DisplayWidth > 0 && probed.DisplayHeight > 0 &&
+                            Math.Abs(probed.RotationDegrees) % 180 == 90)
+                        {
+                            videoWidth = (uint)probed.DisplayWidth;
+                            videoHeight = (uint)probed.DisplayHeight;
+                        }
+
                         if (videoWidth > 0 && videoHeight > 0)
                         {
                             previewSourceWidth = videoWidth;
@@ -1225,9 +1272,18 @@ public sealed partial class StudioWindow
                             {
                                 ClampEraseRegionsToSource((int)videoWidth, (int)videoHeight);
                             }
+                            previewHint.Visibility = Visibility.Collapsed;
+                            previewPlaceholder.Visibility = Visibility.Collapsed;
                         }
-                        previewHint.Visibility = Visibility.Collapsed;
-                        previewPlaceholder.Visibility = Visibility.Collapsed;
+                        else
+                        {
+                            previewSourceWidth = 0;
+                            previewSourceHeight = 0;
+                            previewHint.Text = "音频文件（无视频画面），可使用下方时间轴播放和截取。";
+                            previewHint.Visibility = Visibility.Visible;
+                            previewPlaceholder.Text = "纯音频媒体\n可使用下方时间轴控制播放与选区";
+                            previewPlaceholder.Visibility = Visibility.Visible;
+                        }
 
                         if (mediaDurationSeconds > 0.0)
                         {
@@ -1244,30 +1300,37 @@ public sealed partial class StudioWindow
                             UpdateTextPreviewOverlay(0.0);
                             UpdateVisualBoxesOverlay();
 
+                            previewTimer?.Stop();
                             previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
                             previewTimer.Tick += (_, _) =>
                             {
-                                if (generation != previewGeneration || previewPlayer != player || mediaDurationSeconds <= 0.0) return;
-                                double pos = player.PlaybackSession.Position.TotalSeconds;
-                                if (operation == "trim" && loopTrimPreview && player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing)
+                                if (isClosed || generation != previewGeneration || previewPlayer != player || mediaDurationSeconds <= 0.0) return;
+                                try
                                 {
-                                    if (pos < trimStartSeconds)
+                                    double pos = player.PlaybackSession.Position.TotalSeconds;
+                                    if (operation == "trim" && loopTrimPreview && player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing)
                                     {
-                                        player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
-                                        pos = trimStartSeconds;
+                                        bool canSeekAgain = (DateTime.UtcNow - lastTrimLoopSeekUtc).TotalMilliseconds >= 350;
+                                        if (canSeekAgain && (pos < trimStartSeconds - 0.25 || pos >= trimEndSeconds))
+                                        {
+                                            lastTrimLoopSeekUtc = DateTime.UtcNow;
+                                            player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
+                                            pos = trimStartSeconds;
+                                        }
                                     }
-                                    else if (pos >= trimEndSeconds)
+                                    updatingTrimControls = true;
+                                    previewSeek.Value = Math.Clamp(pos, 0.0, mediaDurationSeconds);
+                                    updatingTrimControls = false;
+                                    UpdatePreviewClock(pos);
+                                    UpdateTextPreviewOverlay(pos);
+                                    if (Math.Abs(pos - lastSyncedSnapshotPosition) >= 0.02)
                                     {
-                                        player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
-                                        pos = trimStartSeconds;
+                                        SyncSnapshotTimestamp(pos);
                                     }
                                 }
-                                updatingTrimControls = true;
-                                previewSeek.Value = Math.Clamp(pos, 0.0, mediaDurationSeconds);
-                                updatingTrimControls = false;
-                                UpdatePreviewClock(pos);
-                                UpdateTextPreviewOverlay(pos);
-                                SyncSnapshotTimestamp(pos);
+                                catch
+                                {
+                                }
                             };
                             previewTimer.Start();
                         }
@@ -1278,11 +1341,30 @@ public sealed partial class StudioWindow
                     }
                 });
             };
+            player.MediaEnded += (_, _) =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (isClosed || generation != previewGeneration || previewPlayer != player) return;
+                    if (operation == "trim" && loopTrimPreview && mediaDurationSeconds > 0.0)
+                    {
+                        try
+                        {
+                            lastTrimLoopSeekUtc = DateTime.UtcNow;
+                            player.PlaybackSession.Position = TimeSpan.FromSeconds(trimStartSeconds);
+                            player.Play();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                });
+            };
             player.MediaFailed += (_, _) =>
             {
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (generation != previewGeneration || previewPlayer != player) return;
+                    if (isClosed || generation != previewGeneration || previewPlayer != player) return;
                     previewHint.Text = "系统播放器暂不支持此编码的预览，但 FFmpeg 仍可正常处理。";
                     previewHint.Visibility = Visibility.Visible;
                     previewPlaceholder.Text = "暂不支持预览此格式\n仍可直接使用 FFmpeg 处理";
@@ -1291,28 +1373,32 @@ public sealed partial class StudioWindow
             };
 
             string fullPath = Path.GetFullPath(path);
-            if (!File.Exists(fullPath))
+            FileStream fileStream = await Task.Run(() =>
             {
-                throw new FileNotFoundException("找不到视频文件。", fullPath);
-            }
-
-            FileStream fileStream = new FileStream(
-                fullPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete,
-                bufferSize: 65536,
-                useAsync: true);
+                if (!File.Exists(fullPath))
+                {
+                    throw new FileNotFoundException("找不到视频文件。", fullPath);
+                }
+                return new FileStream(
+                    fullPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete,
+                    bufferSize: 65536,
+                    useAsync: true);
+            });
             IRandomAccessStream ras = fileStream.AsRandomAccessStream();
-            if (generation != previewGeneration || previewPlayer != player)
+            if (isClosed || generation != previewGeneration || previewPlayer != player)
             {
                 try { ras.Dispose(); } catch { }
                 try { fileStream.Dispose(); } catch { }
                 return;
             }
+            MediaSource mediaSource = MediaSource.CreateFromStream(ras, GuessPreviewMimeType(fullPath));
+            previewMediaSource = mediaSource;
             previewRandomAccessStream = ras;
             previewFileStream = fileStream;
-            player.Source = MediaSource.CreateFromStream(ras, GuessPreviewMimeType(fullPath));
+            player.Source = mediaSource;
         }
         catch (Exception ex)
         {
@@ -1345,6 +1431,9 @@ public sealed partial class StudioWindow
 
     private void InitializeTimelineForLoadedMedia()
     {
+        double gap = Math.Min(0.05, mediaDurationSeconds * 0.5);
+        double maxStart = Math.Max(0.0, mediaDurationSeconds - gap);
+
         if (operation == "trim")
         {
             trimStartSeconds = 0.0;
@@ -1354,9 +1443,9 @@ public sealed partial class StudioWindow
         {
             foreach (TextLayerItem layer in textLayers)
             {
-                layer.StartSeconds = Math.Clamp(layer.StartSeconds, 0.0, mediaDurationSeconds);
-                layer.EndSeconds = Math.Clamp(layer.EndSeconds <= layer.StartSeconds ? Math.Min(5.0, mediaDurationSeconds) : layer.EndSeconds,
-                    Math.Min(mediaDurationSeconds, layer.StartSeconds + 0.05), mediaDurationSeconds);
+                layer.StartSeconds = Math.Clamp(layer.StartSeconds, 0.0, maxStart);
+                double desiredEnd = layer.EndSeconds <= layer.StartSeconds ? Math.Min(5.0, mediaDurationSeconds) : layer.EndSeconds;
+                layer.EndSeconds = Math.Clamp(desiredEnd, Math.Min(mediaDurationSeconds, layer.StartSeconds + gap), mediaDurationSeconds);
             }
             TextLayerItem? active = GetSelectedTextLayer();
             if (active != null)
@@ -1364,16 +1453,19 @@ public sealed partial class StudioWindow
                 trimStartSeconds = active.StartSeconds;
                 trimEndSeconds = active.EndSeconds;
             }
-            if (textXBox != null) textXBox.Maximum = Math.Max(0.0, previewSourceWidth - 1.0);
-            if (textYBox != null) textYBox.Maximum = Math.Max(0.0, previewSourceHeight - 1.0);
+            if (previewSourceWidth > 0 && previewSourceHeight > 0)
+            {
+                if (textXBox != null) textXBox.Maximum = Math.Max(0.0, previewSourceWidth - 1.0);
+                if (textYBox != null) textYBox.Maximum = Math.Max(0.0, previewSourceHeight - 1.0);
+            }
         }
         else if (operation == "erase")
         {
             foreach (EraseRegionItem reg in eraseRegions)
             {
-                reg.StartSeconds = Math.Clamp(reg.StartSeconds, 0.0, mediaDurationSeconds);
-                reg.EndSeconds = Math.Clamp(reg.EndSeconds <= reg.StartSeconds ? mediaDurationSeconds : Math.Min(reg.EndSeconds, mediaDurationSeconds),
-                    Math.Min(mediaDurationSeconds, reg.StartSeconds + 0.05), mediaDurationSeconds);
+                reg.StartSeconds = Math.Clamp(reg.StartSeconds, 0.0, maxStart);
+                double desiredEnd = reg.EndSeconds <= reg.StartSeconds ? mediaDurationSeconds : Math.Min(reg.EndSeconds, mediaDurationSeconds);
+                reg.EndSeconds = Math.Clamp(desiredEnd, Math.Min(mediaDurationSeconds, reg.StartSeconds + gap), mediaDurationSeconds);
             }
             EraseRegionItem? active = GetSelectedEraseRegion();
             if (active != null)
@@ -1391,10 +1483,26 @@ public sealed partial class StudioWindow
 
     private void SyncSnapshotTimestamp(double position)
     {
-        if (operation == "snapshot" && snapshotTimestampBox != null && !snapshotTimestampBox.FocusState.Equals(FocusState.Keyboard))
+        if (operation == "snapshot" && snapshotTimestampBox != null)
         {
-            snapshotTimestampBox.Value = Math.Round(position, 2);
+            object? focused = root.XamlRoot != null ? FocusManager.GetFocusedElement(root.XamlRoot) : null;
+            if (snapshotTimestampBox.FocusState == FocusState.Unfocused && !IsDescendantOf(focused as DependencyObject, snapshotTimestampBox))
+            {
+                lastSyncedSnapshotPosition = position;
+                snapshotTimestampBox.Value = Math.Round(position, 2);
+            }
         }
+    }
+
+    private static bool IsDescendantOf(DependencyObject? child, DependencyObject ancestor)
+    {
+        DependencyObject? cur = child;
+        while (cur != null)
+        {
+            if (ReferenceEquals(cur, ancestor)) return true;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
     }
 
     private void SeekPreview(double seconds)
@@ -1453,6 +1561,12 @@ public sealed partial class StudioWindow
             try { retiring.Source = null; } catch { }
             try { retiring.Dispose(); } catch { }
         }
+        if (previewMediaSource != null)
+        {
+            MediaSource retiringSource = previewMediaSource;
+            previewMediaSource = null;
+            try { retiringSource.Dispose(); } catch { }
+        }
         if (previewRandomAccessStream != null)
         {
             IRandomAccessStream retiringStream = previewRandomAccessStream;
@@ -1465,6 +1579,7 @@ public sealed partial class StudioWindow
             previewFileStream = null;
             try { retiringFile.Dispose(); } catch { }
         }
+        lastSyncedSnapshotPosition = double.NaN;
         previewAspectRatio = 16.0 / 9.0;
         UpdatePreviewViewportSize();
         previewHint.Text = "选择或拖入视频后，画面会在此按原始比例预览。";
@@ -1573,9 +1688,9 @@ public sealed partial class StudioWindow
         WaveformData?[] data = { sourceWaveform, secondaryWaveform, outputWaveform };
         double commonDuration = data.Where(x => x != null).Select(x => x!.DurationSeconds).DefaultIfEmpty(0.0).Max();
         float commonPeak = data.Where(x => x != null).Select(x => x!.Peak).DefaultIfEmpty(0.0f).Max();
-        sourceWaveformView?.SetWaveform(sourceWaveform, commonPeak, commonDuration);
-        secondaryWaveformView?.SetWaveform(secondaryWaveform, commonPeak, commonDuration);
-        outputWaveformView?.SetWaveform(outputWaveform, commonPeak, commonDuration);
+        if (sourceWaveform != null) sourceWaveformView?.SetWaveform(sourceWaveform, commonPeak, commonDuration);
+        if (secondaryWaveform != null) secondaryWaveformView?.SetWaveform(secondaryWaveform, commonPeak, commonDuration);
+        if (outputWaveform != null) outputWaveformView?.SetWaveform(outputWaveform, commonPeak, commonDuration);
     }
 
     private async Task RefreshDenoiseOutputWaveformAsync(string outputPath)

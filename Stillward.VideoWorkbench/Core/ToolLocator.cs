@@ -9,9 +9,9 @@ public static class ToolLocator
 {
     public static string FindFfmpeg(string? customPath = null)
     {
-        string? configured = !string.IsNullOrWhiteSpace(customPath)
+        string? configured = (!string.IsNullOrWhiteSpace(customPath)
             ? customPath
-            : AppSettingsStore.Current.CustomFfmpegPath;
+            : AppSettingsStore.Current.CustomFfmpegPath)?.Trim().Trim('"');
 
         if (!string.IsNullOrWhiteSpace(configured))
         {

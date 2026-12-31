@@ -84,17 +84,21 @@ public static class FfmpegCommandBuilder
             args.AddRange(new[] { "-af", "loudnorm=I=-16:TP=-1.5:LRA=11" });
         }
 
-        string[] codecArgs = format switch
+        string effectiveFormat = format == "copy"
+            ? Path.GetExtension(outputPath).TrimStart('.').ToLowerInvariant()
+            : format;
+
+        string[] codecArgs = effectiveFormat switch
         {
             "wav" => new[] { "-c:a", "pcm_s16le" },
             "flac" => new[] { "-c:a", "flac" },
             "mp3" => new[] { "-c:a", "libmp3lame", "-b:a", bitrate },
-            "opus" => new[] { "-c:a", "libopus", "-b:a", bitrate },
+            "opus" or "ogg" => new[] { "-c:a", "libopus", "-b:a", bitrate },
             _ => new[] { "-c:a", "aac", "-b:a", bitrate }
         };
         args.AddRange(codecArgs);
         args.Add(outputPath);
-        return new BuiltFfmpegPlan(args, expectedDuration, false, format.ToUpperInvariant());
+        return new BuiltFfmpegPlan(args, expectedDuration, false, effectiveFormat.ToUpperInvariant());
     }
 
     private static BuiltFfmpegPlan BuildReplaceOrMix(JobRequest request, string outputPath, IReadOnlyList<MediaInfo?> probedInputs)
@@ -161,11 +165,20 @@ public static class FfmpegCommandBuilder
                 args.AddRange(new[] { "-af", string.Join(',', af) });
             }
             args.AddRange(new[] { "-c:a", "aac", "-b:a", "192k" });
+            if (offsetMs < 0)
+            {
+                args.AddRange(new[] { "-avoid_negative_ts", "make_zero" });
+            }
             if (durationMode == "shortest" || loopSecondary)
             {
                 args.Add("-shortest");
             }
-            args.AddRange(new[] { "-movflags", "+faststart", outputPath });
+            if (Path.GetExtension(outputPath).Equals(".mp4", StringComparison.OrdinalIgnoreCase) ||
+                Path.GetExtension(outputPath).Equals(".mov", StringComparison.OrdinalIgnoreCase))
+            {
+                args.AddRange(new[] { "-movflags", "+faststart" });
+            }
+            args.Add(outputPath);
             return new BuiltFfmpegPlan(args, expectedDuration, false, "画面直通复制");
         }
 
@@ -200,11 +213,18 @@ public static class FfmpegCommandBuilder
             "-map", "[amix]",
             "-c:v", "copy",
             "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
-            outputPath
+            "-b:a", "192k"
         });
+        if (durationMode != "longest" || loopSecondary)
+        {
+            args.Add("-shortest");
+        }
+        if (Path.GetExtension(outputPath).Equals(".mp4", StringComparison.OrdinalIgnoreCase) ||
+            Path.GetExtension(outputPath).Equals(".mov", StringComparison.OrdinalIgnoreCase))
+        {
+            args.AddRange(new[] { "-movflags", "+faststart" });
+        }
+        args.Add(outputPath);
         return new BuiltFfmpegPlan(args, expectedDuration, false, "画面直通复制 + 双轨混音");
     }
 
@@ -248,7 +268,7 @@ public static class FfmpegCommandBuilder
         bool keepVideo = ext is ".mp4" or ".mkv" or ".mov";
         if (keepVideo)
         {
-            args.AddRange(new[] { "-map", "0:v:0?", "-map", "0:a:0", "-c:v", "copy" });
+            args.AddRange(new[] { "-map", "0:V:0?", "-map", "0:a:0", "-c:v", "copy" });
         }
         else
         {
@@ -261,7 +281,9 @@ public static class FfmpegCommandBuilder
             ".wav" => new[] { "-c:a", "pcm_s16le" },
             ".flac" => new[] { "-c:a", "flac" },
             ".mp3" => new[] { "-c:a", "libmp3lame", "-b:a", "192k" },
-            _ => new[] { "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart" }
+            ".opus" or ".ogg" => new[] { "-c:a", "libopus", "-b:a", "192k" },
+            ".mp4" or ".mov" or ".m4a" => new[] { "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart" },
+            _ => new[] { "-c:a", "aac", "-b:a", "192k" }
         });
         args.Add(outputPath);
         return new BuiltFfmpegPlan(args, primary?.DurationSeconds ?? 0.0, false, "FFmpeg FFT 频谱降噪");
@@ -276,6 +298,7 @@ public static class FfmpegCommandBuilder
         MediaInfo? primary = probedInputs.FirstOrDefault();
         string mode = GetString(request.Options, "trimMode", "accurate").ToLowerInvariant();
         string quality = GetString(request.Options, "quality", AppSettingsStore.Current.DefaultQualityPreset);
+        bool hasVideo = primary == null || primary.HasVideo;
         bool hasAudio = primary == null || primary.HasAudio;
 
         if (mode == "multi_concat")
@@ -285,7 +308,7 @@ public static class FfmpegCommandBuilder
             {
                 throw new ArgumentException("请至少添加一个有效的时间片段。");
             }
-            return BuildMultiSegmentConcat(request.Inputs[0], outputPath, segments, hasAudio, encoder, quality);
+            return BuildMultiSegmentConcat(request.Inputs[0], outputPath, segments, hasVideo, hasAudio, encoder, quality);
         }
 
         (double start, double end) = ParseRange(request.Options);
@@ -311,7 +334,7 @@ public static class FfmpegCommandBuilder
             {
                 throw new ArgumentException("删去区间覆盖了整个视频，没有可保留的片段。");
             }
-            return BuildMultiSegmentConcat(request.Inputs[0], outputPath, keepSegments, hasAudio, encoder, quality);
+            return BuildMultiSegmentConcat(request.Inputs[0], outputPath, keepSegments, hasVideo, hasAudio, encoder, quality);
         }
 
         if (mode == "copy")
@@ -321,13 +344,18 @@ public static class FfmpegCommandBuilder
                 "-ss", Fmt(start),
                 "-to", Fmt(end),
                 "-i", request.Inputs[0],
-                "-map", "0:v:0?",
+                "-map", "0:V:0?",
                 "-map", "0:a:0?",
                 "-c", "copy",
-                "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                outputPath
+                "-avoid_negative_ts", "make_zero"
             };
+            if (Path.GetExtension(outputPath).Equals(".mp4", StringComparison.OrdinalIgnoreCase) ||
+                Path.GetExtension(outputPath).Equals(".mov", StringComparison.OrdinalIgnoreCase) ||
+                Path.GetExtension(outputPath).Equals(".m4a", StringComparison.OrdinalIgnoreCase))
+            {
+                copyArgs.AddRange(new[] { "-movflags", "+faststart" });
+            }
+            copyArgs.Add(outputPath);
             return new BuiltFfmpegPlan(copyArgs, clipDuration, false, "极速无损剪切 (Stream Copy)");
         }
 
@@ -336,31 +364,43 @@ public static class FfmpegCommandBuilder
         {
             "-ss", Fmt(start),
             "-to", Fmt(end),
-            "-i", request.Inputs[0],
-            "-map", "0:v:0?",
-            "-map", "0:a:0?"
+            "-i", request.Inputs[0]
         };
-        args.AddRange(HardwareEncoderDetector.BuildVideoEncoderArgs(encoder, quality));
+        if (hasVideo)
+        {
+            args.AddRange(new[] { "-map", "0:V:0?", "-vf", "scale='trunc(iw/2)*2':'trunc(ih/2)*2'" });
+            args.AddRange(HardwareEncoderDetector.BuildVideoEncoderArgs(encoder, quality));
+        }
+        else
+        {
+            args.Add("-vn");
+        }
         if (hasAudio)
         {
-            args.AddRange(new[] { "-c:a", "aac", "-b:a", "192k" });
+            args.AddRange(new[] { "-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k" });
         }
         else
         {
             args.Add("-an");
         }
         args.AddRange(new[] { "-movflags", "+faststart", outputPath });
-        return new BuiltFfmpegPlan(args, clipDuration, encoder.IsHardware, encoder.DisplayName);
+        return new BuiltFfmpegPlan(args, clipDuration, hasVideo && encoder.IsHardware, hasVideo ? encoder.DisplayName : "音频重编码");
     }
 
     private static BuiltFfmpegPlan BuildMultiSegmentConcat(
         string inputPath,
         string outputPath,
         List<TrimSegmentItem> segments,
+        bool hasVideo,
         bool hasAudio,
         VideoEncoderCapability encoder,
         string quality)
     {
+        if (!hasVideo && !hasAudio)
+        {
+            throw new ArgumentException("输入文件没有可用的视频或音频轨道。");
+        }
+
         List<string> filters = new List<string>();
         StringBuilder concatInputs = new StringBuilder();
         double totalDuration = 0.0;
@@ -368,49 +408,55 @@ public static class FfmpegCommandBuilder
         for (int i = 0; i < segments.Count; i++)
         {
             TrimSegmentItem seg = segments[i];
-            if (seg.EndSeconds <= seg.StartSeconds)
+            if (!double.IsFinite(seg.StartSeconds) || !double.IsFinite(seg.EndSeconds) || seg.StartSeconds < 0.0 || seg.EndSeconds <= seg.StartSeconds)
             {
-                throw new ArgumentException($"第 {i + 1} 个片段的结束时间必须大于开始时间。");
+                throw new ArgumentException($"第 {i + 1} 个片段的时间区间无效（结束时间必须大于开始时间且不能为负）。");
             }
             totalDuration += seg.EndSeconds - seg.StartSeconds;
-            filters.Add($"[0:v]trim=start={Fmt(seg.StartSeconds)}:end={Fmt(seg.EndSeconds)},setpts=PTS-STARTPTS[v{i}]");
+            if (hasVideo)
+            {
+                filters.Add($"[0:v]trim=start={Fmt(seg.StartSeconds)}:end={Fmt(seg.EndSeconds)},setpts=PTS-STARTPTS[v{i}]");
+            }
             if (hasAudio)
             {
                 filters.Add($"[0:a]atrim=start={Fmt(seg.StartSeconds)}:end={Fmt(seg.EndSeconds)},asetpts=PTS-STARTPTS[a{i}]");
-                concatInputs.Append($"[v{i}][a{i}]");
             }
-            else
-            {
-                concatInputs.Append($"[v{i}]");
-            }
+            if (hasVideo && hasAudio) concatInputs.Append($"[v{i}][a{i}]");
+            else if (hasVideo) concatInputs.Append($"[v{i}]");
+            else concatInputs.Append($"[a{i}]");
         }
 
-        if (hasAudio)
+        if (hasVideo && hasAudio)
         {
-            filters.Add($"{concatInputs}concat=n={segments.Count}:v=1:a=1[v][a]");
+            filters.Add($"{concatInputs}concat=n={segments.Count}:v=1:a=1[vraw][a]");
+            filters.Add("[vraw]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[v]");
+        }
+        else if (hasVideo)
+        {
+            filters.Add($"{concatInputs}concat=n={segments.Count}:v=1:a=0[vraw]");
+            filters.Add("[vraw]scale='trunc(iw/2)*2':'trunc(ih/2)*2'[v]");
         }
         else
         {
-            filters.Add($"{concatInputs}concat=n={segments.Count}:v=1:a=0[v]");
+            filters.Add($"{concatInputs}concat=n={segments.Count}:v=0:a=1[a]");
         }
 
         List<string> args = new List<string>
         {
             "-i", inputPath,
-            "-filter_complex", string.Join(';', filters),
-            "-map", "[v]"
+            "-filter_complex", string.Join(';', filters)
         };
-        if (hasAudio)
+        if (hasVideo)
         {
-            args.AddRange(new[] { "-map", "[a]" });
+            args.AddRange(new[] { "-map", "[v]" });
+            args.AddRange(HardwareEncoderDetector.BuildVideoEncoderArgs(encoder, quality));
         }
-        args.AddRange(HardwareEncoderDetector.BuildVideoEncoderArgs(encoder, quality));
         if (hasAudio)
         {
-            args.AddRange(new[] { "-c:a", "aac", "-b:a", "192k" });
+            args.AddRange(new[] { "-map", "[a]", "-c:a", "aac", "-b:a", "192k" });
         }
         args.AddRange(new[] { "-movflags", "+faststart", outputPath });
-        return new BuiltFfmpegPlan(args, totalDuration, encoder.IsHardware, encoder.DisplayName);
+        return new BuiltFfmpegPlan(args, totalDuration, hasVideo && encoder.IsHardware, hasVideo ? encoder.DisplayName : "音频拼接");
     }
 
     private static BuiltFfmpegPlan BuildMerge(
@@ -451,8 +497,9 @@ public static class FfmpegCommandBuilder
         MediaInfo? first = probedInputs.FirstOrDefault(x => x != null && x.DisplayWidth > 0 && x.DisplayHeight > 0);
         int width = GetInt(request.Options, "width", first?.DisplayWidth ?? 1920);
         int height = GetInt(request.Options, "height", first?.DisplayHeight ?? 1080);
-        width = Math.Max(2, (width / 2) * 2);
-        height = Math.Max(2, (height / 2) * 2);
+        width = Math.Max(16, (width / 2) * 2);
+        height = Math.Max(16, (height / 2) * 2);
+        int blurRadius = Math.Min(20, Math.Max(1, Math.Min(width, height) / 4 - 1));
 
         int fps = Math.Clamp(GetInt(request.Options, "fps", 30), 10, 120);
         string fitMode = GetString(request.Options, "fitMode", "pad").ToLowerInvariant();
@@ -483,14 +530,14 @@ public static class FfmpegCommandBuilder
             string videoFilter = fitMode switch
             {
                 "crop" =>
-                    $"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={fps},format=yuv420p,settb=1/1000[v{i}]",
+                    $"[{i}:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={fps},format=yuv420p,settb=1/1000[v{i}]",
                 "blur_pad" =>
-                    $"[{i}:v]split=2[bg{i}][fg{i}];" +
-                    $"[bg{i}]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},boxblur=20:2,setsar=1[bgb{i}];" +
+                    $"[{i}:v]setpts=PTS-STARTPTS,split=2[bg{i}][fg{i}];" +
+                    $"[bg{i}]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},boxblur={blurRadius}:2,setsar=1[bgb{i}];" +
                     $"[fg{i}]scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[fgs{i}];" +
                     $"[bgb{i}][fgs{i}]overlay=(W-w)/2:(H-h)/2,fps={fps},format=yuv420p,settb=1/1000[v{i}]",
                 _ =>
-                    $"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p,settb=1/1000[v{i}]"
+                    $"[{i}:v]setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps},format=yuv420p,settb=1/1000[v{i}]"
             };
             filters.Add(videoFilter);
 
@@ -502,7 +549,7 @@ public static class FfmpegCommandBuilder
                 }
                 else
                 {
-                    double silentDur = Math.Max(0.1, info.DurationSeconds);
+                    double silentDur = info.DurationSeconds > 0.05 ? info.DurationSeconds : 1.0;
                     filters.Add($"anullsrc=r=48000:cl=stereo:d={Fmt(silentDur)}[a{i}]");
                 }
             }
@@ -582,12 +629,12 @@ public static class FfmpegCommandBuilder
             string subExt = Path.GetExtension(subtitlePath).ToLowerInvariant();
             if (subExt == ".ass" || subExt == ".ssa")
             {
-                vfChain.Add($"ass='{escapedSub}'");
+                vfChain.Add($"ass=filename='{escapedSub}'");
             }
             else
             {
                 int subSize = Math.Clamp(GetInt(request.Options, "subtitleFontSize", 24), 10, 72);
-                vfChain.Add($"subtitles='{escapedSub}':force_style='FontName=Microsoft YaHei,FontSize={subSize},Outline=2,Shadow=1'");
+                vfChain.Add($"subtitles=filename='{escapedSub}':force_style='FontName=Microsoft YaHei,FontSize={subSize},Outline=2,Shadow=1'");
             }
         }
 
@@ -600,7 +647,8 @@ public static class FfmpegCommandBuilder
             }
 
             string textPath = Path.Combine(Path.GetTempPath(), $"stillward-text-{Guid.NewGuid():N}.txt");
-            File.WriteAllText(textPath, layer.Text, new UTF8Encoding(false));
+            string normalizedText = layer.Text.Replace("\r\n", "\n").Replace('\r', '\n');
+            File.WriteAllText(textPath, normalizedText, new UTF8Encoding(false));
             tempFiles.Add(textPath);
 
             string? fontPath = TextFontCatalog.GetFontFilePath(layer.FontFamily);
@@ -612,7 +660,7 @@ public static class FfmpegCommandBuilder
             string e = Fmt(layer.EndSeconds);
 
             StringBuilder draw = new StringBuilder();
-            draw.Append($"drawtext={fontPart}textfile='{EscapeFilterPath(textPath)}':x={layer.X}:y={layer.Y}:fontsize={fontSize}:fontcolor={color}");
+            draw.Append($"drawtext={fontPart}textfile='{EscapeFilterPath(textPath)}':expansion=none:x={layer.X}:y={layer.Y}:fontsize={fontSize}:fontcolor={color}");
             if (outline > 0)
             {
                 draw.Append($":borderw={outline}:bordercolor=black@0.8");
@@ -626,8 +674,11 @@ public static class FfmpegCommandBuilder
             if (layer.FadeSeconds > 0.01)
             {
                 double fade = Math.Min(layer.FadeSeconds, (layer.EndSeconds - layer.StartSeconds) / 2.0);
-                string f = Fmt(fade);
-                draw.Append($":alpha='if(lt(t,{s}+{f}),(t-{s})/{f},if(gt(t,{e}-{f}),({e}-t)/{f},1))'");
+                if (fade >= 0.005)
+                {
+                    string f = Fmt(fade);
+                    draw.Append($":alpha='if(lt(t,{s}+{f}),(t-{s})/{f},if(gt(t,{e}-{f}),({e}-t)/{f},1))'");
+                }
             }
             draw.Append($":enable='between(t,{s},{e})'");
             vfChain.Add(draw.ToString());
@@ -638,6 +689,8 @@ public static class FfmpegCommandBuilder
             throw new ArgumentException("请至少输入一条文字内容或选择外部字幕文件。");
         }
 
+        vfChain.Add("scale='trunc(iw/2)*2':'trunc(ih/2)*2'");
+
         List<string> args = new List<string>
         {
             "-i", request.Inputs[0],
@@ -646,7 +699,8 @@ public static class FfmpegCommandBuilder
             "-map", "0:a:0?"
         };
         args.AddRange(HardwareEncoderDetector.BuildVideoEncoderArgs(encoder, quality));
-        args.AddRange(new[] { "-c:a", "copy", "-movflags", "+faststart", outputPath });
+        args.AddRange(BuildCompatibleAudioArgs(primary, outputPath));
+        args.AddRange(new[] { "-movflags", "+faststart", outputPath });
         return new BuiltFfmpegPlan(args, primary?.DurationSeconds ?? 0.0, encoder.IsHardware, encoder.DisplayName);
     }
 
@@ -724,26 +778,30 @@ public static class FfmpegCommandBuilder
             }
             else
             {
-                int maxSafeRadius = Math.Max(2, Math.Min(w, h) / 4 - 1);
-                int radius = Math.Clamp(reg.Strength, 2, Math.Min(25, maxSafeRadius));
+                int maxSafeRadius = Math.Max(1, Math.Min(w, h) / 4);
+                int radius = Math.Clamp(reg.Strength, 1, Math.Min(25, maxSafeRadius));
+                int chromaRadius = Math.Max(1, Math.Min(radius, Math.Min(w, h) / 4));
                 filterParts.Add(
                     $"{currentLabel}split=2[b{i}][a{i}];" +
-                    $"[a{i}]crop={w}:{h}:{x}:{y},boxblur={radius}:2[m{i}];" +
+                    $"[a{i}]crop={w}:{h}:{x}:{y},boxblur=luma_radius={radius}:luma_power=2:chroma_radius={chromaRadius}:chroma_power=1[m{i}];" +
                     $"[b{i}][m{i}]overlay={x}:{y}:enable='between(t,{s},{e})'{nextLabel}");
             }
 
             currentLabel = nextLabel;
         }
 
+        filterParts.Add($"{currentLabel}scale='trunc(iw/2)*2':'trunc(ih/2)*2'[vfinal]");
+
         List<string> args = new List<string>
         {
             "-i", request.Inputs[0],
             "-filter_complex", string.Join(';', filterParts),
-            "-map", "[vout]",
+            "-map", "[vfinal]",
             "-map", "0:a:0?"
         };
         args.AddRange(HardwareEncoderDetector.BuildVideoEncoderArgs(encoder, quality));
-        args.AddRange(new[] { "-c:a", "copy", "-movflags", "+faststart", outputPath });
+        args.AddRange(BuildCompatibleAudioArgs(primary, outputPath));
+        args.AddRange(new[] { "-movflags", "+faststart", outputPath });
         return new BuiltFfmpegPlan(args, primary?.DurationSeconds ?? 0.0, encoder.IsHardware, encoder.DisplayName);
     }
 
@@ -819,19 +877,24 @@ public static class FfmpegCommandBuilder
         }
 
         int? targetVideoBitrateKbps = null;
-        int audioBitrateKbps = muteAudio || (primary != null && !primary.HasAudio) ? 0 : GetInt(request.Options, "audioBitrateKbps", 128);
+        int audioBitrateKbps = muteAudio || (primary != null && !primary.HasAudio)
+            ? 0
+            : Math.Max(0, GetInt(request.Options, "audioBitrateKbps", 128));
 
         if (mode == "target_size")
         {
+            if (expectedDuration <= 0.05)
+            {
+                throw new InvalidOperationException("无法读取视频总时长，无法按目标体积计算码率。");
+            }
             double targetMb = Math.Clamp(GetDouble(request.Options, "targetSizeMb", 25.0), 1.0, 20000.0);
-            double duration = Math.Max(1.0, expectedDuration);
             double totalBits = targetMb * 1024.0 * 1024.0 * 8.0 * 0.93;
-            double totalKbps = totalBits / duration / 1000.0;
+            double totalKbps = totalBits / expectedDuration / 1000.0;
             if (audioBitrateKbps > 0 && totalKbps < 320.0)
             {
                 audioBitrateKbps = Math.Min(audioBitrateKbps, 64);
             }
-            targetVideoBitrateKbps = Math.Max(120, (int)Math.Floor(totalKbps - audioBitrateKbps));
+            targetVideoBitrateKbps = Math.Max(150, (int)Math.Floor(totalKbps - audioBitrateKbps));
         }
 
         args.AddRange(new[] { "-map", "0:v:0" });
@@ -935,7 +998,7 @@ public static class FfmpegCommandBuilder
 
         if (Math.Abs(speed - 1.0) > 0.01)
         {
-            vf.Add($"setpts=PTS/{Fmt(speed)}");
+            vf.Add($"setpts=(PTS-STARTPTS)/{Fmt(speed)}");
             if (!muteAudio)
             {
                 af.AddRange(BuildAtempoChain(speed));
@@ -950,6 +1013,8 @@ public static class FfmpegCommandBuilder
                 af.Add("areverse");
             }
         }
+
+        vf.Add("scale='trunc(iw/2)*2':'trunc(ih/2)*2'");
 
         bool hasAudio = !muteAudio && (primary == null || primary.HasAudio);
         List<string> args = new List<string>
@@ -978,7 +1043,7 @@ public static class FfmpegCommandBuilder
         }
         else
         {
-            args.AddRange(new[] { "-c:a", "copy" });
+            args.AddRange(BuildCompatibleAudioArgs(primary, outputPath));
         }
 
         args.AddRange(new[] { "-movflags", "+faststart", outputPath });
@@ -1018,14 +1083,20 @@ public static class FfmpegCommandBuilder
             string targetDir = Path.GetDirectoryName(outputPath) ?? AppContext.BaseDirectory;
             Directory.CreateDirectory(targetDir);
             string stem = Path.GetFileNameWithoutExtension(outputPath);
-            string pattern = Path.Combine(targetDir, $"{stem}_%04d{(string.IsNullOrEmpty(ext) ? ".jpg" : ext)}");
+            string effExt = string.IsNullOrEmpty(ext) ? ".jpg" : ext;
+            string escapedPrefix = Path.Combine(targetDir, stem).Replace("%", "%%");
+            string pattern = $"{escapedPrefix}_%04d{effExt}";
 
             List<string> batchArgs = new List<string>
             {
                 "-i", request.Inputs[0],
                 "-vf", $"fps=1/{Fmt(intervalSec)}"
             };
-            AddImageQualityArgs(batchArgs, ext);
+            if (effExt == ".webp")
+            {
+                batchArgs.AddRange(new[] { "-f", "image2", "-c:v", "libwebp" });
+            }
+            AddImageQualityArgs(batchArgs, effExt);
             batchArgs.Add(pattern);
             return new BuiltFfmpegPlan(batchArgs, duration, false, $"每 {Fmt(intervalSec)} 秒抽帧", WritesSingleOutputFile: false);
         }
@@ -1061,6 +1132,10 @@ public static class FfmpegCommandBuilder
 
     public static IEnumerable<string> BuildAtempoChain(double speed)
     {
+        if (!double.IsFinite(speed) || speed <= 0.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(speed), "播放倍率必须为正数。");
+        }
         List<string> filters = new List<string>();
         double remaining = speed;
         while (remaining > 2.0)
@@ -1075,6 +1150,20 @@ public static class FfmpegCommandBuilder
         }
         filters.Add($"atempo={remaining.ToString("0.####", CultureInfo.InvariantCulture)}");
         return filters;
+    }
+
+    private static string[] BuildCompatibleAudioArgs(MediaInfo? primary, string outputPath)
+    {
+        string outExt = Path.GetExtension(outputPath).ToLowerInvariant();
+        if (outExt is ".mp4" or ".mov")
+        {
+            string codec = primary?.AudioCodec.ToLowerInvariant() ?? "";
+            bool mp4Compatible = codec is "aac" or "mp3" or "ac3" or "eac3" or "alac" or "mp2";
+            return mp4Compatible
+                ? new[] { "-c:a", "copy" }
+                : new[] { "-c:a", "aac", "-b:a", "192k" };
+        }
+        return new[] { "-c:a", "copy" };
     }
 
     public static List<TrimSegmentItem> ReadSegments(JsonElement options)
@@ -1131,8 +1220,8 @@ public static class FfmpegCommandBuilder
     {
         if (options.TryGetProperty("regions", out JsonElement regEl) && regEl.ValueKind == JsonValueKind.Array)
         {
-            List<EraseRegionItem>? parsed = JsonSerializer.Deserialize<List<EraseRegionItem>>(regEl.GetRawText(), JsonOptions.Default);
-            if (parsed != null && parsed.Count > 0) return parsed;
+            return JsonSerializer.Deserialize<List<EraseRegionItem>>(regEl.GetRawText(), JsonOptions.Default)
+                ?? new List<EraseRegionItem>();
         }
 
         // Backwards-compatible single-region format
@@ -1237,7 +1326,8 @@ public static class FfmpegCommandBuilder
         return Path.GetFullPath(path)
             .Replace('\\', '/')
             .Replace(":", "\\:")
-            .Replace("'", "\\'")
+            .Replace("'", "'\\\\\\''")
+            .Replace("=", "\\=")
             .Replace("[", "\\[")
             .Replace("]", "\\]");
     }

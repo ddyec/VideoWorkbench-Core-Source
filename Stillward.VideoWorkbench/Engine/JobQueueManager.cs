@@ -25,10 +25,19 @@ public sealed class JobQueueManager : IDisposable
 
     public int MaxConcurrency
     {
-        get => maxConcurrency;
+        get
+        {
+            lock (sync)
+            {
+                return maxConcurrency;
+            }
+        }
         set
         {
-            maxConcurrency = Math.Clamp(value, 1, 2);
+            lock (sync)
+            {
+                maxConcurrency = Math.Clamp(value, 1, 2);
+            }
             PumpQueue();
         }
     }
@@ -56,26 +65,67 @@ public sealed class JobQueueManager : IDisposable
         }
     }
 
-    public int RunningCount => Volatile.Read(ref runningCount);
+    public int RunningCount
+    {
+        get
+        {
+            lock (sync)
+            {
+                return runningCount;
+            }
+        }
+    }
 
     public QueuedJob Enqueue(string operationLabel, JobRequest request, string? customDisplayName = null)
     {
-        string display = customDisplayName ?? BuildDisplayName(operationLabel, request);
-        QueuedJob job = new QueuedJob
-        {
-            Operation = request.Operation,
-            OperationLabel = operationLabel,
-            DisplayName = display,
-            Request = request,
-            Status = QueuedJobStatus.Queued,
-            Progress = new JobProgress(0, "排队等待", Path.GetFileName(request.Output), "queued")
-        };
-
-        CancellationTokenSource cts = new CancellationTokenSource();
-        jobTokens[job.Id] = cts;
-
+        JobRequest effectiveRequest = request;
+        QueuedJob job;
         lock (sync)
         {
+            if (disposed)
+            {
+                throw new ObjectDisposedException(nameof(JobQueueManager));
+            }
+
+            // De-conflict output path against active queued/running jobs
+            if (!string.IsNullOrWhiteSpace(request.Output))
+            {
+                HashSet<string> activeOutputs = new HashSet<string>(
+                    jobs.Where(j => j.Status is QueuedJobStatus.Queued or QueuedJobStatus.Running && !string.IsNullOrWhiteSpace(j.Request.Output))
+                        .Select(j => Path.GetFullPath(j.Request.Output)),
+                    StringComparer.OrdinalIgnoreCase);
+
+                string fullOut = Path.GetFullPath(request.Output);
+                if (activeOutputs.Contains(fullOut))
+                {
+                    string dir = Path.GetDirectoryName(fullOut) ?? AppContext.BaseDirectory;
+                    string stem = Path.GetFileNameWithoutExtension(fullOut);
+                    string ext = Path.GetExtension(fullOut);
+                    int counter = 2;
+                    string candidate;
+                    do
+                    {
+                        candidate = Path.Combine(dir, $"{stem}_{counter}{ext}");
+                        counter++;
+                    }
+                    while (File.Exists(candidate) || activeOutputs.Contains(Path.GetFullPath(candidate)));
+                    effectiveRequest = request with { Output = candidate };
+                }
+            }
+
+            string display = customDisplayName ?? BuildDisplayName(operationLabel, effectiveRequest);
+            job = new QueuedJob
+            {
+                Operation = effectiveRequest.Operation,
+                OperationLabel = operationLabel,
+                DisplayName = display,
+                Request = effectiveRequest,
+                Status = QueuedJobStatus.Queued,
+                Progress = new JobProgress(0, "排队等待", Path.GetFileName(effectiveRequest.Output), "queued")
+            };
+
+            CancellationTokenSource cts = new CancellationTokenSource();
+            jobTokens[job.Id] = cts;
             jobs.Insert(0, job);
         }
 
@@ -86,11 +136,16 @@ public sealed class JobQueueManager : IDisposable
 
     public bool CancelJob(string jobId)
     {
-        QueuedJob? target;
+        QueuedJob? cancelledQueued = null;
+        bool shouldCancelRunning = false;
         lock (sync)
         {
-            target = jobs.FirstOrDefault(j => j.Id == jobId);
+            QueuedJob? target = jobs.FirstOrDefault(j => j.Id == jobId);
             if (target == null) return false;
+            if (target.Status is QueuedJobStatus.Completed or QueuedJobStatus.Failed or QueuedJobStatus.Cancelled)
+            {
+                return false;
+            }
             if (target.Status == QueuedJobStatus.Queued)
             {
                 target.Status = QueuedJobStatus.Cancelled;
@@ -101,11 +156,22 @@ public sealed class JobQueueManager : IDisposable
                 {
                     queuedCts.Dispose();
                 }
-                JobUpdated?.Invoke(target);
-                QueueChanged?.Invoke();
-                return true;
+                cancelledQueued = target;
+            }
+            else if (target.Status == QueuedJobStatus.Running)
+            {
+                shouldCancelRunning = true;
             }
         }
+
+        if (cancelledQueued != null)
+        {
+            JobUpdated?.Invoke(cancelledQueued);
+            QueueChanged?.Invoke();
+            return true;
+        }
+
+        if (!shouldCancelRunning) return false;
 
         if (jobTokens.TryGetValue(jobId, out CancellationTokenSource? cts))
         {
@@ -124,8 +190,11 @@ public sealed class JobQueueManager : IDisposable
         lock (sync)
         {
             original = jobs.FirstOrDefault(j => j.Id == jobId);
+            if (original == null || original.Status is QueuedJobStatus.Queued or QueuedJobStatus.Running)
+            {
+                return null;
+            }
         }
-        if (original == null) return null;
         return Enqueue(original.OperationLabel, original.Request, original.DisplayName);
     }
 
@@ -166,14 +235,12 @@ public sealed class JobQueueManager : IDisposable
 
     private void PumpQueue()
     {
-        if (disposed) return;
-
         while (true)
         {
             QueuedJob? next = null;
             lock (sync)
             {
-                if (runningCount >= maxConcurrency) return;
+                if (disposed || runningCount >= maxConcurrency) return;
                 // Pick the oldest queued job (FIFO order)
                 next = jobs.LastOrDefault(j => j.Status == QueuedJobStatus.Queued);
                 if (next == null) return;
@@ -197,40 +264,54 @@ public sealed class JobQueueManager : IDisposable
             ? cts.Token
             : CancellationToken.None;
 
+        engine.Progress += p =>
+        {
+            bool updated = false;
+            lock (sync)
+            {
+                if (job.Status == QueuedJobStatus.Running)
+                {
+                    job.Progress = p;
+                    updated = true;
+                }
+            }
+            if (updated) JobUpdated?.Invoke(job);
+        };
+
         try
         {
-            Progress<JobProgress> progress = new Progress<JobProgress>(p =>
+            JobResult result = await engine.ExecuteAsync(job.Request, progressSink: null, token).ConfigureAwait(false);
+            lock (sync)
             {
-                job.Progress = p;
-                JobUpdated?.Invoke(job);
-            });
+                job.Result = result;
+                job.FinishedAt = DateTimeOffset.Now;
 
-            JobResult result = await engine.ExecuteAsync(job.Request, progress, token).ConfigureAwait(false);
-            job.Result = result;
-            job.FinishedAt = DateTimeOffset.Now;
-
-            if (token.IsCancellationRequested)
-            {
-                job.Status = QueuedJobStatus.Cancelled;
-                job.Progress = new JobProgress(job.Progress.Percent, "已取消", result.Detail, "cancelled");
-            }
-            else if (result.Success)
-            {
-                job.Status = QueuedJobStatus.Completed;
-                job.Progress = new JobProgress(100, "已完成", result.Detail, "done");
-            }
-            else
-            {
-                job.Status = QueuedJobStatus.Failed;
-                job.Progress = new JobProgress(job.Progress.Percent, "失败", result.Detail, "failed");
+                if (token.IsCancellationRequested)
+                {
+                    job.Status = QueuedJobStatus.Cancelled;
+                    job.Progress = new JobProgress(job.Progress.Percent, "已取消", result.Detail, "cancelled");
+                }
+                else if (result.Success)
+                {
+                    job.Status = QueuedJobStatus.Completed;
+                    job.Progress = new JobProgress(100, "已完成", result.Detail, "done");
+                }
+                else
+                {
+                    job.Status = QueuedJobStatus.Failed;
+                    job.Progress = new JobProgress(job.Progress.Percent, "失败", result.Detail, "failed");
+                }
             }
         }
         catch (Exception ex)
         {
-            job.FinishedAt = DateTimeOffset.Now;
-            job.Status = token.IsCancellationRequested ? QueuedJobStatus.Cancelled : QueuedJobStatus.Failed;
-            job.Result = new JobResult(false, "处理失败", ex.Message, job.Request.Output);
-            job.Progress = new JobProgress(0, "失败", ex.Message, "failed");
+            lock (sync)
+            {
+                job.FinishedAt = DateTimeOffset.Now;
+                job.Status = token.IsCancellationRequested ? QueuedJobStatus.Cancelled : QueuedJobStatus.Failed;
+                job.Result = new JobResult(false, "处理失败", ex.Message, job.Request.Output);
+                job.Progress = new JobProgress(0, "失败", ex.Message, "failed");
+            }
         }
         finally
         {
@@ -239,7 +320,10 @@ public sealed class JobQueueManager : IDisposable
             {
                 doneCts.Dispose();
             }
-            Interlocked.Decrement(ref runningCount);
+            lock (sync)
+            {
+                runningCount = Math.Max(0, runningCount - 1);
+            }
             JobUpdated?.Invoke(job);
             JobCompleted?.Invoke(job);
             QueueChanged?.Invoke();
@@ -260,7 +344,10 @@ public sealed class JobQueueManager : IDisposable
 
     public void Dispose()
     {
-        disposed = true;
+        lock (sync)
+        {
+            disposed = true;
+        }
         CancelAll();
     }
 }

@@ -46,6 +46,7 @@ public sealed partial class StudioWindow : Window
     private static readonly string[] VideoExtensions = { ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".flv", ".wmv" };
     private static readonly string[] AudioExtensions = { ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus", ".wma" };
     private static readonly string[] SubtitleExtensions = { ".srt", ".ass", ".ssa", ".vtt" };
+    private static readonly string[] ImageExtensions = { ".jpg", ".jpeg", ".png", ".webp", ".bmp" };
 
     private static readonly OperationDefinition[] Operations =
     {
@@ -152,6 +153,11 @@ public sealed partial class StudioWindow : Window
         Spacing = 10.0,
         Padding = new Thickness(28.0, 12.0, 28.0, 16.0)
     };
+    private readonly StackPanel commandButtonsRow = new StackPanel
+    {
+        Orientation = Orientation.Horizontal,
+        Spacing = 10.0
+    };
 
     private readonly StackPanel editable = new StackPanel { Spacing = 18.0 };
     private readonly StackPanel settings = new StackPanel { Spacing = 14.0 };
@@ -206,10 +212,15 @@ public sealed partial class StudioWindow : Window
 
     private string operation = "trim";
     private string output = "";
+    private string batchOutputDirectory = "";
     private bool userPickedOutputManually;
+    private bool preserveInputsForNextRender;
+    private bool isClosed;
     private string secondary = "";
     private string? activeLiveJobId;
     private long mediaProbeGeneration;
+    private CheckBox? cropToggle;
+    private bool isColorDialogOpen;
 
     // Multi-item states for advanced operations
     private readonly List<TrimSegmentItem> trimSegments = new List<TrimSegmentItem>();
@@ -251,7 +262,7 @@ public sealed partial class StudioWindow : Window
         appSettings = AppSettingsStore.Load();
         queueManager = new JobQueueManager(appSettings.MaxConcurrentJobs);
 
-        base.Title = "Stillward VideoWorkbench 2.0";
+        base.Title = "Stillward VideoWorkbench";
         base.SystemBackdrop = new MicaBackdrop();
         base.AppWindow.Resize(new SizeInt32(1340, 920));
         string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "App.ico");
@@ -333,18 +344,13 @@ public sealed partial class StudioWindow : Window
         };
         contentGrid.Children.Add(pageScrollViewer);
 
-        StackPanel commands = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 10.0
-        };
         startNowButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
         ToolTipService.SetToolTip(startNowButton, "立即提交任务到后台处理 (Ctrl+Enter)");
         ToolTipService.SetToolTip(enqueueButton, "添加到后台队列并可继续准备下一个任务");
-        commands.Children.Add(startNowButton);
-        commands.Children.Add(enqueueButton);
+        commandButtonsRow.Children.Add(startNowButton);
+        commandButtonsRow.Children.Add(enqueueButton);
 
-        commandArea.Children.Add(commands);
+        commandArea.Children.Add(commandButtonsRow);
         commandArea.Children.Add(liveQueueBar);
         commandArea.Children.Add(result);
         Grid.SetRow(commandArea, 1);
@@ -390,9 +396,18 @@ public sealed partial class StudioWindow : Window
             inputs.Clear();
             secondary = "";
             output = "";
+            batchOutputDirectory = "";
             userPickedOutputManually = false;
+            externalSubtitlePath = "";
+            if (subtitlePathLabel != null) subtitlePathLabel.Text = "未加载外部字幕";
+            trimSegments.Clear();
+            RebuildTrimSegmentsList();
+            cropEnabled = false;
+            cropAspectLock = null;
+            if (cropToggle != null) cropToggle.IsChecked = false;
             RenderFiles();
             UpdateStart();
+            UpdateCompressSizeEstimate();
         };
         recentFilesButton.Click += (_, _) => ShowRecentFilesFlyout();
         outputButton.Content = outputLabel;
@@ -400,16 +415,24 @@ public sealed partial class StudioWindow : Window
         resetOutputButton.Click += (_, _) =>
         {
             userPickedOutputManually = false;
+            batchOutputDirectory = "";
             RefreshAutoOutputPath();
             UpdateStart();
         };
 
-        queueManager.QueueChanged += () => DispatcherQueue.TryEnqueue(OnQueueChangedUi);
-        queueManager.JobUpdated += job => DispatcherQueue.TryEnqueue(() => OnJobUpdatedUi(job));
-        queueManager.JobCompleted += job => DispatcherQueue.TryEnqueue(() => OnJobCompletedUi(job));
+        Action onQueueChangedHandler = () => { if (!isClosed) DispatcherQueue.TryEnqueue(OnQueueChangedUi); };
+        Action<QueuedJob> onJobUpdatedHandler = job => { if (!isClosed) DispatcherQueue.TryEnqueue(() => OnJobUpdatedUi(job)); };
+        Action<QueuedJob> onJobCompletedHandler = job => { if (!isClosed) DispatcherQueue.TryEnqueue(() => OnJobCompletedUi(job)); };
+        queueManager.QueueChanged += onQueueChangedHandler;
+        queueManager.JobUpdated += onJobUpdatedHandler;
+        queueManager.JobCompleted += onJobCompletedHandler;
 
         base.Closed += (_, _) =>
         {
+            isClosed = true;
+            queueManager.QueueChanged -= onQueueChangedHandler;
+            queueManager.JobUpdated -= onJobUpdatedHandler;
+            queueManager.JobCompleted -= onJobCompletedHandler;
             queueManager.Dispose();
             StopVideoPreview();
             CancelWaveformLoad();
@@ -564,42 +587,51 @@ public sealed partial class StudioWindow : Window
             List<string> droppedFiles = items.OfType<StorageFile>().Select(f => f.Path).Where(File.Exists).ToList();
             if (droppedFiles.Count == 0) return;
 
-            // If user dropped on Queue/Settings, automatically switch to Trim (or Extract for audio)
+            List<string> subFiles = droppedFiles.Where(p => SubtitleExtensions.Contains(Path.GetExtension(p).ToLowerInvariant())).ToList();
+            List<string> mediaFiles = droppedFiles.Where(IsSupportedMediaPath).ToList();
+
+            if (subFiles.Count == 0 && mediaFiles.Count == 0)
+            {
+                ShowNotice("不支持的文件格式", "请拖入常见视频（MP4/MKV/MOV/AVI/WebM）、音频或字幕（SRT/ASS）文件。", InfoBarSeverity.Warning);
+                return;
+            }
+
+            // If user dropped on Queue/Settings, automatically switch to an appropriate tool AFTER validating file types
             if (operation is "queue" or "settings")
             {
-                string targetOp = IsAudioPath(droppedFiles[0]) ? "denoise" : "trim";
+                string targetOp = mediaFiles.Count == 0 && subFiles.Count > 0
+                    ? "text"
+                    : (IsAudioPath(mediaFiles[0]) ? "denoise" : "trim");
                 operation = targetOp;
                 navigation.SelectedItem = navItems[targetOp];
             }
 
             // Handle subtitle file dropped onto Text Overlay page
-            if (operation == "text")
+            if (operation == "text" && subFiles.Count > 0)
             {
-                string? subFile = droppedFiles.FirstOrDefault(p => SubtitleExtensions.Contains(Path.GetExtension(p).ToLowerInvariant()));
-                if (subFile != null)
-                {
-                    externalSubtitlePath = subFile;
-                    if (subtitlePathLabel != null) subtitlePathLabel.Text = $"已加载字幕：{Path.GetFileName(subFile)}";
-                    droppedFiles.RemoveAll(p => SubtitleExtensions.Contains(Path.GetExtension(p).ToLowerInvariant()));
-                    if (droppedFiles.Count == 0) return;
-                }
+                externalSubtitlePath = subFiles[0];
+                if (subtitlePathLabel != null) subtitlePathLabel.Text = $"已加载字幕：{Path.GetFileName(externalSubtitlePath)}";
+                if (mediaFiles.Count == 0) return;
             }
 
-            // Handle audio file dropped onto Replace/Mix page when video is already loaded
-            if (operation == "replace" && inputs.Count > 0 && droppedFiles.Count == 1 && IsAudioPath(droppedFiles[0]))
+            // Handle audio file dropped onto Replace/Mix page (works whether video is already loaded or not)
+            if (operation == "replace" && mediaFiles.Count > 0 && mediaFiles.All(IsAudioPath))
             {
-                secondary = droppedFiles[0];
+                secondary = mediaFiles[0];
                 AppSettingsStore.AddRecentFile(secondary);
                 RenderFiles();
                 UpdateStart();
                 return;
             }
 
-            List<string> mediaFiles = droppedFiles.Where(IsSupportedMediaPath).ToList();
-            if (mediaFiles.Count == 0)
+            if (!OperationAcceptsAudioAsPrimary(operation))
             {
-                ShowNotice("不支持的文件格式", "请拖入常见视频（MP4/MKV/MOV/AVI/WebM）或音频文件。", InfoBarSeverity.Warning);
-                return;
+                mediaFiles = mediaFiles.Where(p => !IsAudioPath(p)).ToList();
+                if (mediaFiles.Count == 0)
+                {
+                    ShowNotice("当前工具需要视频文件", "此功能仅支持导入视频文件；如需处理纯音频，请切换到“截取与分段”或“音频净化与增强”。", InfoBarSeverity.Warning);
+                    return;
+                }
             }
 
             ApplyImportedFiles(mediaFiles, append: operation == "merge" || GetCurrentOp().SupportsBatch);
@@ -612,8 +644,24 @@ public sealed partial class StudioWindow : Window
 
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (root.XamlRoot == null) return;
+
+        // Ignore global shortcuts when a ContentDialog or popup (e.g. ColorPicker / ComboBox dropdown) is open
+        foreach (Microsoft.UI.Xaml.Controls.Primitives.Popup popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot))
+        {
+            if (popup.Child is ContentDialog || popup.IsLightDismissEnabled)
+            {
+                return;
+            }
+        }
+
         bool ctrl = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) != 0;
+        bool alt = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu) & CoreVirtualKeyStates.Down) != 0;
         bool shift = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & CoreVirtualKeyStates.Down) != 0;
+        if (alt) return;
+
+        object? focused = FocusManager.GetFocusedElement(root.XamlRoot);
+        bool inTextInput = IsInsideTextOrInputControl(focused as DependencyObject);
 
         if (ctrl && e.Key == VirtualKey.O && operation is not ("queue" or "settings"))
         {
@@ -623,18 +671,13 @@ public sealed partial class StudioWindow : Window
         }
         if (ctrl && e.Key == VirtualKey.Enter && startNowButton.IsEnabled && operation is not ("queue" or "settings"))
         {
+            if (focused is TextBox { AcceptsReturn: true }) return;
             e.Handled = true;
             SubmitCurrentJob(switchToQueueIfBatch: false);
             return;
         }
 
-        // Do not steal typing keys when user is typing in a TextBox / NumberBox / ComboBox
-        object? focused = FocusManager.GetFocusedElement(root.XamlRoot);
-        if (focused is TextBox or NumberBox or PasswordBox or RichEditBox)
-        {
-            return;
-        }
-
+        if (ctrl || inTextInput) return;
         if (previewPlayer == null || mediaDurationSeconds <= 0.0) return;
 
         switch (e.Key)
@@ -662,12 +705,27 @@ public sealed partial class StudioWindow : Window
         }
     }
 
+    private static bool IsInsideTextOrInputControl(DependencyObject? element)
+    {
+        DependencyObject? current = element;
+        while (current != null)
+        {
+            if (current is TextBox or NumberBox or PasswordBox or RichEditBox or ComboBox or AutoSuggestBox or MediaTransportControls)
+            {
+                return true;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+
     private OperationDefinition GetCurrentOp() =>
         Operations.FirstOrDefault(o => o.Id == operation) ?? Operations[0];
 
     private void ApplyImportedFiles(IReadOnlyList<string> newFiles, bool append)
     {
         if (newFiles.Count == 0) return;
+        bool hadInputs = inputs.Count > 0;
         if (!append)
         {
             inputs.Clear();
@@ -689,8 +747,11 @@ public sealed partial class StudioWindow : Window
             AppSettingsStore.AddRecentFile(path);
         }
 
-        userPickedOutputManually = false;
-        RefreshAutoOutputPath();
+        if (!append || !hadInputs || string.IsNullOrWhiteSpace(output))
+        {
+            userPickedOutputManually = false;
+            RefreshAutoOutputPath();
+        }
         RenderFiles();
         UpdateStart();
     }
@@ -698,10 +759,13 @@ public sealed partial class StudioWindow : Window
     private void ShowRecentFilesFlyout()
     {
         MenuFlyout flyout = new MenuFlyout();
-        List<string> recents = AppSettingsStore.Current.RecentFiles.Where(File.Exists).ToList();
+        List<string> recents = AppSettingsStore.Current.RecentFiles
+            .Where(File.Exists)
+            .Where(p => OperationAcceptsAudioAsPrimary(operation) || !IsAudioPath(p))
+            .ToList();
         if (recents.Count == 0)
         {
-            flyout.Items.Add(new MenuFlyoutItem { Text = "暂无最近打开的文件", IsEnabled = false });
+            flyout.Items.Add(new MenuFlyoutItem { Text = "暂无适用的最近打开文件", IsEnabled = false });
         }
         else
         {
@@ -710,7 +774,7 @@ public sealed partial class StudioWindow : Window
                 MenuFlyoutItem item = new MenuFlyoutItem { Text = Path.GetFileName(path) };
                 ToolTipService.SetToolTip(item, path);
                 string captured = path;
-                item.Click += (_, _) => ApplyImportedFiles(new[] { captured }, append: operation == "merge");
+                item.Click += (_, _) => ApplyImportedFiles(new[] { captured }, append: operation == "merge" || GetCurrentOp().SupportsBatch);
                 flyout.Items.Add(item);
             }
             flyout.Items.Add(new MenuFlyoutSeparator());
@@ -725,22 +789,47 @@ public sealed partial class StudioWindow : Window
         flyout.ShowAt(recentFilesButton);
     }
 
-    private void SendOutputToTool(string filePath, string targetOperation)
+    private void SendOutputToTool(string filePath, string targetOperation) =>
+        SendOutputsToTool(new[] { filePath }, targetOperation);
+
+    private void SendOutputsToTool(IReadOnlyList<string> filePaths, string targetOperation)
     {
-        if (!File.Exists(filePath))
+        List<string> valid = filePaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
+        if (valid.Count == 0)
         {
             Error("输出文件不存在或已被移动。");
             return;
         }
+
+        OperationDefinition? targetOpDef = Operations.FirstOrDefault(o => o.Id == targetOperation);
+        bool keepMultiple = targetOperation == "merge" || (targetOpDef?.SupportsBatch == true);
+
         inputs.Clear();
-        inputs.Add(filePath);
+        if (keepMultiple)
+        {
+            inputs.AddRange(valid);
+        }
+        else
+        {
+            inputs.Add(valid[0]);
+        }
         secondary = "";
+        batchOutputDirectory = "";
         userPickedOutputManually = false;
-        AppSettingsStore.AddRecentFile(filePath);
+        AppSettingsStore.AddRecentFile(valid[0]);
+
+        preserveInputsForNextRender = true;
         operation = targetOperation;
         if (navItems.TryGetValue(targetOperation, out NavigationViewItem? item))
         {
-            navigation.SelectedItem = item;
+            if (ReferenceEquals(navigation.SelectedItem, item))
+            {
+                RenderOperation();
+            }
+            else
+            {
+                navigation.SelectedItem = item;
+            }
         }
         else
         {
@@ -748,10 +837,21 @@ public sealed partial class StudioWindow : Window
         }
     }
 
-    private MenuFlyout BuildSendToToolFlyout(string filePath)
+    private IEnumerable<OperationDefinition> GetCompatibleTargetOperations(string filePath)
+    {
+        if (IsImagePath(filePath)) return Enumerable.Empty<OperationDefinition>();
+        if (IsAudioPath(filePath))
+        {
+            return Operations.Where(o => OperationAcceptsAudioAsPrimary(o.Id));
+        }
+        return Operations;
+    }
+
+    private MenuFlyout BuildSendToToolFlyout(IReadOnlyList<string> filePaths)
     {
         MenuFlyout flyout = new MenuFlyout();
-        foreach (OperationDefinition op in Operations)
+        string primary = filePaths.FirstOrDefault() ?? "";
+        foreach (OperationDefinition op in GetCompatibleTargetOperations(primary))
         {
             MenuFlyoutItem item = new MenuFlyoutItem
             {
@@ -759,7 +859,7 @@ public sealed partial class StudioWindow : Window
                 Icon = new FontIcon { Glyph = op.Glyph }
             };
             string targetId = op.Id;
-            item.Click += (_, _) => SendOutputToTool(filePath, targetId);
+            item.Click += (_, _) => SendOutputsToTool(filePaths, targetId);
             flyout.Items.Add(item);
         }
         return flyout;
@@ -850,6 +950,10 @@ public sealed partial class StudioWindow : Window
 
     private static bool IsAudioPath(string path) => AudioExtensions.Contains(Path.GetExtension(path).ToLowerInvariant());
 
+    private static bool IsImagePath(string path) => ImageExtensions.Contains(Path.GetExtension(path).ToLowerInvariant());
+
+    private static bool OperationAcceptsAudioAsPrimary(string opId) => opId is "trim" or "extract" or "denoise";
+
     private static bool IsSupportedMediaPath(string path)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
@@ -858,22 +962,28 @@ public sealed partial class StudioWindow : Window
 
     private bool UsesVideoPreview() => GetCurrentOp().UsesVideoPreview;
 
-    private string CurrentExtension()
+    private string CurrentExtension(string? forInputPath = null)
     {
+        string? targetInput = forInputPath ?? (inputs.Count > 0 ? inputs[0] : null);
         switch (operation)
         {
             case "extract":
                 string fmt = values.TryGetValue("format", out Func<object>? getFmt) ? getFmt().ToString() ?? "m4a" : "m4a";
+                bool normalize = values.TryGetValue("normalize", out Func<object>? getNorm) && getNorm() is bool nb && nb;
                 if (fmt == "copy")
                 {
-                    if (inputs.Count > 0 && probedMediaCache.TryGetValue(inputs[0], out MediaInfo? info))
+                    if (normalize) return ".m4a";
+                    if (targetInput != null && probedMediaCache.TryGetValue(targetInput, out MediaInfo? info))
                     {
-                        return info.AudioCodec.ToLowerInvariant() switch
+                        string ac = info.AudioCodec.ToLowerInvariant();
+                        if (ac.StartsWith("pcm_", StringComparison.Ordinal)) return ".wav";
+                        return ac switch
                         {
                             "mp3" => ".mp3",
                             "flac" => ".flac",
                             "opus" => ".opus",
-                            "pcm_s16le" or "pcm_s24le" => ".wav",
+                            "vorbis" => ".ogg",
+                            "ac3" or "eac3" or "dts" => ".mka",
                             _ => ".m4a"
                         };
                     }
@@ -889,9 +999,55 @@ public sealed partial class StudioWindow : Window
             case "snapshot":
                 string imgFmt = values.TryGetValue("imageFormat", out Func<object>? getImg) ? getImg().ToString() ?? "jpg" : "jpg";
                 return "." + imgFmt;
+            case "trim":
+            {
+                string trimMode = values.TryGetValue("trimMode", out Func<object>? getTm) ? getTm().ToString() ?? "copy" : "copy";
+                if (trimMode == "copy" && targetInput != null)
+                {
+                    string srcExt = Path.GetExtension(targetInput).ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(srcExt) && srcExt is ".mkv" or ".webm" or ".mov" or ".mp3" or ".m4a" or ".wav" or ".flac" or ".ogg" or ".opus")
+                    {
+                        return srcExt;
+                    }
+                }
+                if (targetInput != null && IsAudioPath(targetInput)) return ".m4a";
+                return ".mp4";
+            }
+            case "merge":
+            {
+                string mergeMode = values.TryGetValue("mergeMode", out Func<object>? getMm) ? getMm().ToString() ?? "reencode" : "reencode";
+                if (mergeMode == "fast_copy" && targetInput != null)
+                {
+                    string srcExt = Path.GetExtension(targetInput).ToLowerInvariant();
+                    if (srcExt is ".mkv" or ".webm" or ".mov") return srcExt;
+                }
+                return ".mp4";
+            }
+            case "replace":
+            {
+                if (targetInput != null)
+                {
+                    string srcExt = Path.GetExtension(targetInput).ToLowerInvariant();
+                    if (srcExt is ".mkv" or ".mov") return srcExt;
+                }
+                return ".mp4";
+            }
             default:
                 return ".mp4";
         }
+    }
+
+    private List<string> GetReservedOutputPaths(params string[] extra)
+    {
+        List<string> reserved = queueManager.Snapshot()
+            .Where(j => j.Status is QueuedJobStatus.Queued or QueuedJobStatus.Running && !string.IsNullOrWhiteSpace(j.Request.Output))
+            .Select(j => j.Request.Output)
+            .ToList();
+        foreach (string item in extra)
+        {
+            if (!string.IsNullOrWhiteSpace(item)) reserved.Add(item);
+        }
+        return reserved;
     }
 
     private void RefreshAutoOutputPath()
@@ -902,7 +1058,8 @@ public sealed partial class StudioWindow : Window
             output = "";
             return;
         }
-        output = OutputPathHelper.SuggestOutputPath(inputs[0], operation, CurrentExtension());
+        string? overrideDir = !string.IsNullOrWhiteSpace(batchOutputDirectory) ? batchOutputDirectory : null;
+        output = OutputPathHelper.SuggestOutputPath(inputs[0], operation, CurrentExtension(), GetReservedOutputPaths(), overrideDir);
     }
 
     private void UpdateStart()
@@ -923,10 +1080,12 @@ public sealed partial class StudioWindow : Window
 
         if (isBatch)
         {
-            string dir = appSettings.UseCustomOutputDirectory && !string.IsNullOrWhiteSpace(appSettings.CustomOutputDirectory)
-                ? appSettings.CustomOutputDirectory
-                : Path.GetDirectoryName(output) ?? "各源文件目录";
-            outputLabel.Text = $"批量自动命名保存至：{dir}（共 {inputs.Count} 个输出文件）";
+            string dir = !string.IsNullOrWhiteSpace(batchOutputDirectory)
+                ? batchOutputDirectory
+                : (appSettings.UseCustomOutputDirectory && !string.IsNullOrWhiteSpace(appSettings.CustomOutputDirectory)
+                    ? appSettings.CustomOutputDirectory
+                    : "各源文件所在目录");
+            outputLabel.Text = $"批量自动命名保存至：{dir}（共 {inputs.Count} 个输出文件，点击可改选输出目录）";
         }
         else
         {
@@ -950,7 +1109,11 @@ public sealed partial class StudioWindow : Window
         try
         {
             FileOpenPicker picker = new FileOpenPicker(AppWindow.Id);
-            string[] exts = audioOnly ? AudioExtensions : VideoExtensions.Concat(AudioExtensions).ToArray();
+            string[] exts = audioOnly
+                ? AudioExtensions
+                : (OperationAcceptsAudioAsPrimary(operation)
+                    ? VideoExtensions.Concat(AudioExtensions).ToArray()
+                    : VideoExtensions);
             foreach (string ext in exts) picker.FileTypeFilter.Add(ext);
 
             if (!audioOnly && (operation == "merge" || GetCurrentOp().SupportsBatch))
@@ -987,6 +1150,19 @@ public sealed partial class StudioWindow : Window
     {
         try
         {
+            bool isBatch = GetCurrentOp().SupportsBatch && inputs.Count > 1;
+            if (isBatch)
+            {
+                FolderPicker folderPicker = new FolderPicker(AppWindow.Id);
+                PickFolderResult? folder = await folderPicker.PickSingleFolderAsync();
+                if (folder != null && !string.IsNullOrWhiteSpace(folder.Path))
+                {
+                    batchOutputDirectory = folder.Path;
+                    UpdateStart();
+                }
+                return;
+            }
+
             string ext = CurrentExtension();
             FileSavePicker picker = new FileSavePicker(AppWindow.Id)
             {
@@ -995,11 +1171,23 @@ public sealed partial class StudioWindow : Window
                     : ((inputs.Count > 0 ? Path.GetFileNameWithoutExtension(inputs[0]) : "Stillward") + "-" + operation),
                 DefaultFileExtension = ext
             };
+            string? suggestedDir = !string.IsNullOrWhiteSpace(output)
+                ? Path.GetDirectoryName(output)
+                : (inputs.Count > 0 ? Path.GetDirectoryName(inputs[0]) : null);
+            if (!string.IsNullOrWhiteSpace(suggestedDir) && Directory.Exists(suggestedDir))
+            {
+                picker.SuggestedFolder = suggestedDir;
+            }
             picker.FileTypeChoices.Add("输出媒体", new List<string> { ext });
             PickFileResult? file = await picker.PickSaveFileAsync();
             if (file != null && !string.IsNullOrWhiteSpace(file.Path))
             {
-                output = file.Path;
+                string chosen = file.Path;
+                if (string.IsNullOrEmpty(Path.GetExtension(chosen)))
+                {
+                    chosen += ext;
+                }
+                output = chosen;
                 userPickedOutputManually = true;
             }
             UpdateStart();
@@ -1019,7 +1207,7 @@ public sealed partial class StudioWindow : Window
             probedMediaCache[path] = info;
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (gen != mediaProbeGeneration || inputs.Count == 0 || !string.Equals(inputs[0], path, StringComparison.OrdinalIgnoreCase))
+                if (isClosed || gen != mediaProbeGeneration || inputs.Count == 0 || !string.Equals(inputs[0], path, StringComparison.OrdinalIgnoreCase))
                 {
                     return;
                 }
@@ -1028,9 +1216,26 @@ public sealed partial class StudioWindow : Window
                 RefreshAutoOutputPath();
                 UpdateStart();
                 UpdateCompressSizeEstimate();
-                if (info.DisplayWidth > 0 && info.DisplayHeight > 0 && operation == "transform" && cropWidth == 640 && cropHeight == 360 && cropX == 0 && cropY == 0)
+                if (info.DisplayWidth > 0 && info.DisplayHeight > 0)
                 {
-                    ResetCropToFullFrame(info.DisplayWidth, info.DisplayHeight);
+                    // Fix rotated (portrait) video geometry when NaturalVideoWidth/Height were coded (pre-rotation)
+                    if (previewSourceWidth > 0 && previewSourceHeight > 0 &&
+                        (previewSourceWidth != (uint)info.DisplayWidth || previewSourceHeight != (uint)info.DisplayHeight) &&
+                        Math.Abs(info.RotationDegrees) % 180 == 90)
+                    {
+                        previewSourceWidth = (uint)info.DisplayWidth;
+                        previewSourceHeight = (uint)info.DisplayHeight;
+                        previewAspectRatio = (double)info.DisplayWidth / info.DisplayHeight;
+                        UpdatePreviewViewportSize();
+                        if (operation == "transform") ResetCropToFullFrame(info.DisplayWidth, info.DisplayHeight);
+                        if (operation == "erase" && eraseRegions.Count > 0) ClampEraseRegionsToSource(info.DisplayWidth, info.DisplayHeight);
+                        UpdateTextPreviewOverlay();
+                        UpdateVisualBoxesOverlay();
+                    }
+                    else if (operation == "transform" && cropWidth == 640 && cropHeight == 360 && cropX == 0 && cropY == 0)
+                    {
+                        ResetCropToFullFrame(info.DisplayWidth, info.DisplayHeight);
+                    }
                 }
             });
         }
@@ -1038,7 +1243,7 @@ public sealed partial class StudioWindow : Window
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (gen == mediaProbeGeneration) mediaInfoCard.Visibility = Visibility.Collapsed;
+                if (!isClosed && gen == mediaProbeGeneration) mediaInfoCard.Visibility = Visibility.Collapsed;
             });
         }
     }
@@ -1052,11 +1257,12 @@ public sealed partial class StudioWindow : Window
 
             if (op.SupportsBatch && inputs.Count > 1)
             {
-                List<string> reserved = new List<string>();
-                string ext = CurrentExtension();
+                List<string> reserved = GetReservedOutputPaths();
+                string? overrideDir = !string.IsNullOrWhiteSpace(batchOutputDirectory) ? batchOutputDirectory : null;
                 foreach (string inputFile in inputs)
                 {
-                    string batchOut = OutputPathHelper.SuggestOutputPath(inputFile, operation, ext, reserved);
+                    string ext = CurrentExtension(inputFile);
+                    string batchOut = OutputPathHelper.SuggestOutputPath(inputFile, operation, ext, reserved, overrideDir);
                     reserved.Add(batchOut);
                     JobRequest req = new JobRequest(
                         operation,
@@ -1102,8 +1308,8 @@ public sealed partial class StudioWindow : Window
             QueuedJob job = queueManager.Enqueue(op.Label, singleRequest);
             if (!userPickedOutputManually)
             {
-                // Auto-advance next suggested filename so rapid repeated exports never collide!
-                output = OutputPathHelper.SuggestOutputPath(inputs[0], operation, CurrentExtension(), new[] { singleRequest.Output });
+                // Auto-advance next suggested filename reserving all active queued jobs so rapid repeated exports never collide!
+                output = OutputPathHelper.SuggestOutputPath(inputs[0], operation, CurrentExtension(), GetReservedOutputPaths(job.Request.Output));
                 UpdateStart();
             }
 

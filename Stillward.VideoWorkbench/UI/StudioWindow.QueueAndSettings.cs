@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -15,10 +16,20 @@ namespace Stillward.VideoWorkbench;
 
 public sealed partial class StudioWindow
 {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr ILCreateFromPathW(string pszPath);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
+
+    [DllImport("shell32.dll")]
+    private static extern void ILFree(IntPtr pidl);
+
     private readonly Dictionary<string, (ProgressBar Bar, TextBlock Detail, TextBlock StatusBadge)> queueCardRefs = new();
 
     private void OnQueueChangedUi()
     {
+        if (isClosed) return;
         IReadOnlyList<QueuedJob> all = queueManager.Snapshot();
         int activeCount = all.Count(j => j.Status is QueuedJobStatus.Running or QueuedJobStatus.Queued);
 
@@ -53,6 +64,7 @@ public sealed partial class StudioWindow
 
     private void OnJobUpdatedUi(QueuedJob job)
     {
+        if (isClosed) return;
         if (job.Id == activeLiveJobId && job.Status == QueuedJobStatus.Running)
         {
             int pendingCount = queueManager.Snapshot().Count(j => j.Status == QueuedJobStatus.Queued);
@@ -62,7 +74,7 @@ public sealed partial class StudioWindow
             liveQueueProgress.Value = job.Progress.Percent;
         }
 
-        if (operation == "queue" && queueCardRefs.TryGetValue(job.Id, out var refs))
+        if (operation == "queue" && job.Status == QueuedJobStatus.Running && queueCardRefs.TryGetValue(job.Id, out var refs))
         {
             refs.Bar.Value = job.Progress.Percent;
             refs.Detail.Text = $"{job.Progress.Title} · {job.Progress.Percent}% · {job.Progress.Detail}";
@@ -72,44 +84,58 @@ public sealed partial class StudioWindow
 
     private void OnJobCompletedUi(QueuedJob job)
     {
+        if (isClosed) return;
         JobResult? res = job.Result;
         if (res == null) return;
 
-        if (job.Operation == "denoise" && operation == "denoise" && res.Success && !string.IsNullOrWhiteSpace(res.Output))
+        if (job.Status == QueuedJobStatus.Completed &&
+            job.Operation == "denoise" &&
+            operation == "denoise" &&
+            res.Success &&
+            !string.IsNullOrWhiteSpace(res.Output) &&
+            inputs.Count > 0 &&
+            job.Request.Inputs.Count > 0 &&
+            string.Equals(job.Request.Inputs[0], inputs[0], StringComparison.OrdinalIgnoreCase))
         {
             _ = RefreshDenoiseOutputWaveformAsync(res.Output);
         }
 
-        if (res.Success && !string.IsNullOrWhiteSpace(res.Output))
+        if (job.Status == QueuedJobStatus.Completed && res.Success && !string.IsNullOrWhiteSpace(res.Output))
         {
             string sizeInfo = res.FormatSizeSummary();
             string msg = string.IsNullOrWhiteSpace(sizeInfo) ? res.Detail : $"{res.Detail} · {sizeInfo}";
+            IReadOnlyList<string> producedOutputs = res.Outputs != null && res.Outputs.Count > 0
+                ? res.Outputs
+                : new[] { res.Output };
+            bool isImageOutput = IsImagePath(res.Output);
 
             Button sendOrOpenBtn = new Button { Content = "打开 / 下一步 ▾" };
             MenuFlyout menu = new MenuFlyout();
             MenuFlyoutItem openLoc = new MenuFlyoutItem { Text = "在资源管理器中显示", Icon = new FontIcon { Glyph = "\ue8da" } };
             openLoc.Click += (_, _) => OpenInExplorer(res.Output);
-            MenuFlyoutItem playOut = new MenuFlyoutItem { Text = "使用默认播放器播放", Icon = new FontIcon { Glyph = "\ue768" } };
+            MenuFlyoutItem playOut = new MenuFlyoutItem { Text = isImageOutput ? "使用默认查看器打开" : "使用默认播放器播放", Icon = new FontIcon { Glyph = "\ue768" } };
             playOut.Click += (_, _) => OpenWithDefaultApp(res.Output);
             menu.Items.Add(openLoc);
             menu.Items.Add(playOut);
-            menu.Items.Add(new MenuFlyoutSeparator());
 
-            MenuFlyoutSubItem sendSub = new MenuFlyoutSubItem { Text = "继续发送到其他工具处理…", Icon = new FontIcon { Glyph = "\ue724" } };
-            foreach (OperationDefinition op in Operations)
+            if (!isImageOutput)
             {
-                MenuFlyoutItem subItem = new MenuFlyoutItem { Text = op.Label, Icon = new FontIcon { Glyph = op.Glyph } };
-                string targetOp = op.Id;
-                string outFile = res.Output;
-                subItem.Click += (_, _) => SendOutputToTool(outFile, targetOp);
-                sendSub.Items.Add(subItem);
+                menu.Items.Add(new MenuFlyoutSeparator());
+                MenuFlyoutSubItem sendSub = new MenuFlyoutSubItem { Text = "继续发送到其他工具处理…", Icon = new FontIcon { Glyph = "\ue724" } };
+                foreach (OperationDefinition op in GetCompatibleTargetOperations(res.Output))
+                {
+                    MenuFlyoutItem subItem = new MenuFlyoutItem { Text = op.Label, Icon = new FontIcon { Glyph = op.Glyph } };
+                    string targetOp = op.Id;
+                    subItem.Click += (_, _) => SendOutputsToTool(producedOutputs, targetOp);
+                    sendSub.Items.Add(subItem);
+                }
+                menu.Items.Add(sendSub);
             }
-            menu.Items.Add(sendSub);
             sendOrOpenBtn.Flyout = menu;
 
             ShowNotice($"{job.OperationLabel}完成", msg, InfoBarSeverity.Success, sendOrOpenBtn);
 
-            if (appSettings.AutoOpenFolderOnComplete)
+            if (appSettings.AutoOpenFolderOnComplete && queueManager.ActiveCount == 0)
             {
                 OpenInExplorer(res.Output);
             }
@@ -129,7 +155,9 @@ public sealed partial class StudioWindow
         StopVideoPreview();
         CancelWaveformLoad();
         DetachReusableControls();
-        commandArea.Visibility = Visibility.Collapsed;
+        commandButtonsRow.Visibility = Visibility.Collapsed;
+        settingsHardwareStatusText = null;
+        settingsEncoderCombo = null;
         page.Children.Clear();
         queueCardRefs.Clear();
 
@@ -251,15 +279,22 @@ public sealed partial class StudioWindow
                 if (job.Status == QueuedJobStatus.Completed && !string.IsNullOrWhiteSpace(job.Result?.Output))
                 {
                     string outPath = job.Result.Output;
+                    IReadOnlyList<string> allOuts = job.Result.Outputs != null && job.Result.Outputs.Count > 0
+                        ? job.Result.Outputs
+                        : new[] { outPath };
+                    bool isImg = IsImagePath(outPath);
                     actions.Children.Add(Action("打开文件位置", () => OpenInExplorer(outPath)));
-                    actions.Children.Add(Action("播放成片", () => OpenWithDefaultApp(outPath)));
+                    actions.Children.Add(Action(isImg ? "查看图片" : "播放成片", () => OpenWithDefaultApp(outPath)));
 
-                    Button sendBtn = new Button
+                    if (!isImg)
                     {
-                        Content = "发送到其他工具 ▾",
-                        Flyout = BuildSendToToolFlyout(outPath)
-                    };
-                    actions.Children.Add(sendBtn);
+                        Button sendBtn = new Button
+                        {
+                            Content = "发送到其他工具 ▾",
+                            Flyout = BuildSendToToolFlyout(allOuts)
+                        };
+                        actions.Children.Add(sendBtn);
+                    }
                 }
                 if (job.Status is QueuedJobStatus.Failed or QueuedJobStatus.Cancelled)
                 {
@@ -278,7 +313,10 @@ public sealed partial class StudioWindow
         StopVideoPreview();
         CancelWaveformLoad();
         DetachReusableControls();
-        commandArea.Visibility = Visibility.Collapsed;
+        commandButtonsRow.Visibility = Visibility.Collapsed;
+        queueCardRefs.Clear();
+        queuePageListPanel = null;
+        queueSummaryText = null;
         page.Children.Clear();
         page.Children.Add(Text("设置与硬件加速", 26.0, semibold: true));
 
@@ -370,15 +408,30 @@ public sealed partial class StudioWindow
         };
         workflow.Children.Add(autoOpenSwitch);
 
+        bool updatingCustomDirSwitch = false;
         ToggleSwitch customDirSwitch = new ToggleSwitch
         {
             Header = "统一导出到指定默认文件夹（关闭则保存到各源文件同级目录）",
-            IsOn = appSettings.UseCustomOutputDirectory
+            IsOn = appSettings.UseCustomOutputDirectory && !string.IsNullOrWhiteSpace(appSettings.CustomOutputDirectory)
         };
-        TextBlock customDirLabel = Text(string.IsNullOrWhiteSpace(appSettings.CustomOutputDirectory) ? "未选择自定义目录" : appSettings.CustomOutputDirectory, 12.5);
+        string dirDisplay = string.IsNullOrWhiteSpace(appSettings.CustomOutputDirectory)
+            ? "未选择自定义目录"
+            : (Directory.Exists(appSettings.CustomOutputDirectory)
+                ? appSettings.CustomOutputDirectory
+                : $"{appSettings.CustomOutputDirectory}（目录当前不存在，导出时将尝试创建或回退）");
+        TextBlock customDirLabel = Text(dirDisplay, 12.5);
         customDirLabel.Opacity = 0.8;
         customDirSwitch.Toggled += (_, _) =>
         {
+            if (updatingCustomDirSwitch) return;
+            if (customDirSwitch.IsOn && string.IsNullOrWhiteSpace(appSettings.CustomOutputDirectory))
+            {
+                updatingCustomDirSwitch = true;
+                customDirSwitch.IsOn = false;
+                updatingCustomDirSwitch = false;
+                ShowNotice("尚未选择文件夹", "请先点击下方“选择默认导出文件夹…”指定目录。", InfoBarSeverity.Warning);
+                return;
+            }
             appSettings.UseCustomOutputDirectory = customDirSwitch.IsOn;
             AppSettingsStore.Save(appSettings);
         };
@@ -395,7 +448,9 @@ public sealed partial class StudioWindow
                 {
                     appSettings.CustomOutputDirectory = folder.Path;
                     appSettings.UseCustomOutputDirectory = true;
+                    updatingCustomDirSwitch = true;
                     customDirSwitch.IsOn = true;
+                    updatingCustomDirSwitch = false;
                     customDirLabel.Text = folder.Path;
                     AppSettingsStore.Save(appSettings);
                 }
@@ -435,10 +490,23 @@ public sealed partial class StudioWindow
         };
         Button saveFfmpeg = Action("保存并生效", () =>
         {
-            appSettings.CustomFfmpegPath = ffmpegBox.Text.Trim();
+            string cleaned = ffmpegBox.Text.Trim().Trim('"');
+            if (!string.IsNullOrWhiteSpace(cleaned))
+            {
+                string candidate = Directory.Exists(cleaned) ? Path.Combine(cleaned, "ffmpeg.exe") : cleaned;
+                if (!File.Exists(candidate))
+                {
+                    ShowNotice("FFmpeg 路径无效", $"找不到指定文件：{candidate}", InfoBarSeverity.Error);
+                    return;
+                }
+                cleaned = Path.GetFullPath(candidate);
+            }
+            appSettings.CustomFfmpegPath = cleaned;
             AppSettingsStore.Save(appSettings);
-            _ = ProbeHardwareEncodersAsync(forceRefresh: true);
             RenderPreferences();
+            if (settingsHardwareStatusText != null) settingsHardwareStatusText.Text = "正在重新探测硬件编码器…";
+            _ = ProbeHardwareEncodersAsync(forceRefresh: true);
+            ShowNotice("FFmpeg 路径已保存", string.IsNullOrWhiteSpace(cleaned) ? "已恢复自动查找默认 FFmpeg。" : $"已切换为：{cleaned}", InfoBarSeverity.Success);
         });
         saveFfmpeg.VerticalAlignment = VerticalAlignment.Bottom;
         ffmpegRow.Children.Add(ffmpegBox);
@@ -512,32 +580,94 @@ public sealed partial class StudioWindow
         _ => Color.FromArgb(255, 148, 163, 184)
     };
 
-    private static void OpenInExplorer(string filePath)
+    private void OpenInExplorer(string filePath)
     {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            Error("无法打开文件位置：路径为空。");
+            return;
+        }
         try
         {
-            Process.Start(new ProcessStartInfo("explorer.exe")
+            string fullPath = Path.GetFullPath(filePath);
+            if (Directory.Exists(fullPath))
             {
-                UseShellExecute = false,
-                ArgumentList = { "/select," + Path.GetFullPath(filePath) }
-            });
+                Process.Start(new ProcessStartInfo("explorer.exe")
+                {
+                    UseShellExecute = false,
+                    Arguments = $"\"{fullPath}\""
+                });
+                return;
+            }
+
+            if (File.Exists(fullPath))
+            {
+                IntPtr pidl = ILCreateFromPathW(fullPath);
+                if (pidl != IntPtr.Zero)
+                {
+                    try
+                    {
+                        int hr = SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0);
+                        if (hr == 0) return;
+                    }
+                    finally
+                    {
+                        ILFree(pidl);
+                    }
+                }
+
+                // Fallback: quote ONLY the path, never the /select, prefix
+                Process.Start(new ProcessStartInfo("explorer.exe")
+                {
+                    UseShellExecute = false,
+                    Arguments = $"/select,\"{fullPath}\""
+                });
+                return;
+            }
+
+            string? parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe")
+                {
+                    UseShellExecute = false,
+                    Arguments = $"\"{parentDir}\""
+                });
+                ShowNotice("文件已移动或删除", $"找不到目标文件，已为您打开所在目录：{parentDir}", InfoBarSeverity.Warning);
+                return;
+            }
+
+            Error($"找不到目标文件或目录：{fullPath}");
         }
-        catch
+        catch (Exception ex)
         {
+            Error("无法打开资源管理器：" + (string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message));
         }
     }
 
-    private static void OpenWithDefaultApp(string filePath)
+    private void OpenWithDefaultApp(string filePath)
     {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            Error("无法打开文件：路径为空。");
+            return;
+        }
         try
         {
-            Process.Start(new ProcessStartInfo(Path.GetFullPath(filePath))
+            string fullPath = Path.GetFullPath(filePath);
+            if (!File.Exists(fullPath))
+            {
+                Error($"文件不存在或已被移动：{fullPath}");
+                return;
+            }
+            Process.Start(new ProcessStartInfo(fullPath)
             {
                 UseShellExecute = true
             });
         }
-        catch
+        catch (Exception ex)
         {
+            Error("无法使用默认程序打开：" + (string.IsNullOrWhiteSpace(ex.Message) ? ex.GetType().Name : ex.Message));
         }
     }
 }

@@ -43,6 +43,7 @@ public sealed partial class StudioWindow
         cropYBox = null;
         cropWBox = null;
         cropHBox = null;
+        cropToggle = null;
         trimSegmentsListPanel = null;
         textLayersListPanel = null;
         textLayerEditorPanel = null;
@@ -51,9 +52,17 @@ public sealed partial class StudioWindow
         eraseRegionEditorPanel = null;
         compressEstimateLabel = null;
         snapshotTimestampBox = null;
+        queueCardRefs.Clear();
+        queuePageListPanel = null;
+        queueSummaryText = null;
+        settingsHardwareStatusText = null;
+        settingsEncoderCombo = null;
+        sourceWaveformView = null;
+        secondaryWaveformView = null;
+        outputWaveformView = null;
 
         DetachReusableControls();
-        commandArea.Visibility = Visibility.Visible;
+        commandButtonsRow.Visibility = Visibility.Visible;
 
         OperationDefinition op = GetCurrentOp();
         page.Children.Clear();
@@ -62,11 +71,17 @@ public sealed partial class StudioWindow
         videoPreviewSection.Children.Clear();
         values.Clear();
 
-        // Keep or clear media according to user setting
-        if (!appSettings.KeepMediaOnToolSwitch)
+        // Keep or clear media according to user setting (unless preserving sent output)
+        bool preserveNow = preserveInputsForNextRender;
+        preserveInputsForNextRender = false;
+        if (!preserveNow && !appSettings.KeepMediaOnToolSwitch)
         {
             inputs.Clear();
             secondary = "";
+            externalSubtitlePath = "";
+            trimSegments.Clear();
+            cropEnabled = false;
+            cropAspectLock = null;
         }
         else if (!op.SupportsBatch && operation != "merge" && inputs.Count > 1)
         {
@@ -75,6 +90,12 @@ public sealed partial class StudioWindow
             inputs.Add(first);
         }
 
+        if (!OperationAcceptsAudioAsPrimary(operation))
+        {
+            inputs.RemoveAll(IsAudioPath);
+        }
+
+        batchOutputDirectory = "";
         userPickedOutputManually = false;
         output = "";
         result.IsOpen = false;
@@ -302,16 +323,31 @@ public sealed partial class StudioWindow
         StackPanel segBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6.0 };
         segBtns.Children.Add(Action("＋ 将当前选区加入列表", () =>
         {
-            if (trimEndSeconds <= trimStartSeconds)
+            double s = trimStartSeconds;
+            double e = trimEndSeconds;
+            if (mediaDurationSeconds <= 0.0 && trimStartBox != null && trimEndBox != null)
             {
-                Error("请先在时间轴选择有效的起止时间。");
+                try
+                {
+                    s = FfmpegCommandBuilder.ParseTimeSeconds(trimStartBox.Text);
+                    e = FfmpegCommandBuilder.ParseTimeSeconds(trimEndBox.Text);
+                }
+                catch
+                {
+                    Error("起止时间格式无效，请输入秒数或 MM:SS。");
+                    return;
+                }
+            }
+            if (!double.IsFinite(s) || !double.IsFinite(e) || s < 0.0 || e <= s)
+            {
+                Error("请先在时间轴或输入框设置有效的起止时间（结束时间须大于开始时间）。");
                 return;
             }
             trimSegments.Add(new TrimSegmentItem
             {
                 Label = $"片段{trimSegments.Count + 1}",
-                StartSeconds = Math.Round(trimStartSeconds, 3),
-                EndSeconds = Math.Round(trimEndSeconds, 3)
+                StartSeconds = Math.Round(s, 3),
+                EndSeconds = Math.Round(e, 3)
             });
             RebuildTrimSegmentsList();
         }));
@@ -436,7 +472,7 @@ public sealed partial class StudioWindow
     {
         // Visual Crop section
         StackPanel cropSection = new StackPanel { Spacing = 8.0 };
-        CheckBox cropToggle = new CheckBox
+        cropToggle = new CheckBox
         {
             Content = "启用可视化画面裁剪（在左侧预览直接拖绿框）",
             IsChecked = cropEnabled
@@ -474,10 +510,40 @@ public sealed partial class StudioWindow
         cropSection.Children.Add(ratioRow);
 
         Grid cropCoords = Columns(4, cropSection);
-        cropXBox = MakeCoordNumberBox("X", cropX, 0, 16384, v => { if (!updatingCropBoxes) { cropX = v; UpdateVisualBoxesOverlay(); } });
-        cropYBox = MakeCoordNumberBox("Y", cropY, 0, 16384, v => { if (!updatingCropBoxes) { cropY = v; UpdateVisualBoxesOverlay(); } });
-        cropWBox = MakeCoordNumberBox("宽", cropWidth, 16, 16384, v => { if (!updatingCropBoxes) { cropWidth = Math.Max(2, (v / 2) * 2); UpdateVisualBoxesOverlay(); } });
-        cropHBox = MakeCoordNumberBox("高", cropHeight, 16, 16384, v => { if (!updatingCropBoxes) { cropHeight = Math.Max(2, (v / 2) * 2); UpdateVisualBoxesOverlay(); } });
+        cropXBox = MakeCoordNumberBox("X", cropX, 0, 16384, v =>
+        {
+            if (updatingCropBoxes) return;
+            cropX = previewSourceWidth > 16 ? Math.Clamp(v, 0, (int)previewSourceWidth - 16) : v;
+            if (previewSourceWidth > 16 && cropX + cropWidth > previewSourceWidth)
+            {
+                cropWidth = Math.Max(16, (((int)previewSourceWidth - cropX) / 2) * 2);
+            }
+            UpdateVisualBoxesOverlay();
+        });
+        cropYBox = MakeCoordNumberBox("Y", cropY, 0, 16384, v =>
+        {
+            if (updatingCropBoxes) return;
+            cropY = previewSourceHeight > 16 ? Math.Clamp(v, 0, (int)previewSourceHeight - 16) : v;
+            if (previewSourceHeight > 16 && cropY + cropHeight > previewSourceHeight)
+            {
+                cropHeight = Math.Max(16, (((int)previewSourceHeight - cropY) / 2) * 2);
+            }
+            UpdateVisualBoxesOverlay();
+        });
+        cropWBox = MakeCoordNumberBox("宽", cropWidth, 16, 16384, v =>
+        {
+            if (updatingCropBoxes) return;
+            int maxW = previewSourceWidth > 16 ? Math.Max(16, (int)previewSourceWidth - cropX) : 16384;
+            cropWidth = Math.Max(16, (Math.Clamp(v, 16, maxW) / 2) * 2);
+            UpdateVisualBoxesOverlay();
+        });
+        cropHBox = MakeCoordNumberBox("高", cropHeight, 16, 16384, v =>
+        {
+            if (updatingCropBoxes) return;
+            int maxH = previewSourceHeight > 16 ? Math.Max(16, (int)previewSourceHeight - cropY) : 16384;
+            cropHeight = Math.Max(16, (Math.Clamp(v, 16, maxH) / 2) * 2);
+            UpdateVisualBoxesOverlay();
+        });
         cropCoords.Children.Add(cropXBox);
         cropCoords.Children.Add(cropYBox);
         cropCoords.Children.Add(cropWBox);
@@ -536,6 +602,10 @@ public sealed partial class StudioWindow
     {
         cropAspectLock = ratio;
         cropEnabled = true;
+        if (cropToggle != null && cropToggle.IsChecked != true)
+        {
+            cropToggle.IsChecked = true;
+        }
         if (ratio.HasValue && previewSourceWidth > 0 && previewSourceHeight > 0)
         {
             int srcW = (int)previewSourceWidth;
@@ -626,6 +696,7 @@ public sealed partial class StudioWindow
         });
 
         RebuildTextLayersUi();
+        SyncTimelineFromActiveTextLayer();
     }
 
     private void SyncTimelineFromActiveTextLayer()
@@ -923,22 +994,34 @@ public sealed partial class StudioWindow
 
     private async Task ShowCustomLayerColorDialogAsync(TextLayerItem layer)
     {
-        if (root.XamlRoot == null) return;
+        if (root.XamlRoot == null || isColorDialogOpen) return;
+        isColorDialogOpen = true;
         Color prev = ParseHexColorOrDefault(layer.TextColor, Colors.White);
-        ColorPicker picker = new ColorPicker { Color = prev, IsAlphaEnabled = false };
-        picker.ColorChanged += (_, e) => ApplyLayerColor(layer, e.NewColor);
-        ContentDialog dialog = new ContentDialog
+        try
         {
-            Title = "自定义文字颜色",
-            Content = picker,
-            PrimaryButtonText = "应用",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = root.XamlRoot
-        };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            ColorPicker picker = new ColorPicker { Color = prev, IsAlphaEnabled = false };
+            picker.ColorChanged += (_, e) => ApplyLayerColor(layer, e.NewColor);
+            ContentDialog dialog = new ContentDialog
+            {
+                Title = "自定义文字颜色",
+                Content = picker,
+                PrimaryButtonText = "应用",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = root.XamlRoot
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            {
+                ApplyLayerColor(layer, prev);
+            }
+        }
+        catch
         {
             ApplyLayerColor(layer, prev);
+        }
+        finally
+        {
+            isColorDialogOpen = false;
         }
     }
 
@@ -1029,6 +1112,7 @@ public sealed partial class StudioWindow
         settings.Children.Add(eraseRegionEditorPanel);
 
         RebuildEraseRegionsUi();
+        SyncTimelineFromActiveEraseRegion();
     }
 
     private void SyncTimelineFromActiveEraseRegion()
@@ -1149,10 +1233,44 @@ public sealed partial class StudioWindow
         eraseRegionEditorPanel.Children.Add(strengthSlider);
 
         Grid xywh = Columns(2, eraseRegionEditorPanel);
-        eraseXBox = MakeCoordNumberBox("X 坐标", active.X, 0, 16384, v => { if (!updatingEraseBoxes) { active.X = v; UpdateVisualBoxesOverlay(); } });
-        eraseYBox = MakeCoordNumberBox("Y 坐标", active.Y, 0, 16384, v => { if (!updatingEraseBoxes) { active.Y = v; UpdateVisualBoxesOverlay(); } });
-        eraseWBox = MakeCoordNumberBox("区域宽度", active.Width, 8, 16384, v => { if (!updatingEraseBoxes) { active.Width = v; UpdateVisualBoxesOverlay(); } });
-        eraseHBox = MakeCoordNumberBox("区域高度", active.Height, 8, 16384, v => { if (!updatingEraseBoxes) { active.Height = v; UpdateVisualBoxesOverlay(); } });
+        eraseXBox = MakeCoordNumberBox("X 坐标", active.X, 0, 16384, v =>
+        {
+            if (updatingEraseBoxes) return;
+            active.X = previewSourceWidth > 16 ? Math.Clamp(v, 0, (int)previewSourceWidth - 16) : v;
+            if (previewSourceWidth > 16 && active.X + active.Width > previewSourceWidth)
+            {
+                active.Width = Math.Max(16, (int)previewSourceWidth - active.X);
+            }
+            RefreshEraseRegionListLabelsOnly();
+            UpdateVisualBoxesOverlay();
+        });
+        eraseYBox = MakeCoordNumberBox("Y 坐标", active.Y, 0, 16384, v =>
+        {
+            if (updatingEraseBoxes) return;
+            active.Y = previewSourceHeight > 16 ? Math.Clamp(v, 0, (int)previewSourceHeight - 16) : v;
+            if (previewSourceHeight > 16 && active.Y + active.Height > previewSourceHeight)
+            {
+                active.Height = Math.Max(16, (int)previewSourceHeight - active.Y);
+            }
+            RefreshEraseRegionListLabelsOnly();
+            UpdateVisualBoxesOverlay();
+        });
+        eraseWBox = MakeCoordNumberBox("区域宽度", active.Width, 16, 16384, v =>
+        {
+            if (updatingEraseBoxes) return;
+            int maxW = previewSourceWidth > 16 ? Math.Max(16, (int)previewSourceWidth - active.X) : 16384;
+            active.Width = Math.Clamp(v, 16, maxW);
+            RefreshEraseRegionListLabelsOnly();
+            UpdateVisualBoxesOverlay();
+        });
+        eraseHBox = MakeCoordNumberBox("区域高度", active.Height, 16, 16384, v =>
+        {
+            if (updatingEraseBoxes) return;
+            int maxH = previewSourceHeight > 16 ? Math.Max(16, (int)previewSourceHeight - active.Y) : 16384;
+            active.Height = Math.Clamp(v, 16, maxH);
+            RefreshEraseRegionListLabelsOnly();
+            UpdateVisualBoxesOverlay();
+        });
         xywh.Children.Add(eraseXBox);
         xywh.Children.Add(eraseYBox);
         xywh.Children.Add(eraseWBox);
@@ -1254,7 +1372,9 @@ public sealed partial class StudioWindow
         Grid.SetColumn((FrameworkElement)row.Children[1], 1);
 
         StackPanel opts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16.0 };
-        Check("normalize", "EBU R128 响度标准化（防止音量过小或爆音）", false, opts);
+        CheckBox normBox = Check("normalize", "EBU R128 响度标准化（防止音量过小或爆音，会重编码）", false, opts);
+        normBox.Checked += (_, _) => { RefreshAutoOutputPath(); UpdateStart(); };
+        normBox.Unchecked += (_, _) => { RefreshAutoOutputPath(); UpdateStart(); };
         Check("useRange", "仅导出指定时间区间", false, opts);
         settings.Children.Add(opts);
 
@@ -1274,7 +1394,7 @@ public sealed partial class StudioWindow
 
         Grid volGrid = Columns(2);
         SliderControl("originalVolume", "原视频人声音量（混音模式生效）", 0.0, 2.0, 1.0, 0.05, v => $"{v * 100:0}%", volGrid);
-        SliderControl("secondaryVolume", "新音轨 / BGM 音量", 0.0, 2.0, 0.55, 0.05, v => $"{v * 100:0}%", volGrid);
+        SliderControl("secondaryVolume", "新音轨 / BGM 音量", 0.0, 2.0, 1.0, 0.05, v => $"{v * 100:0}%", volGrid);
         Grid.SetColumn((FrameworkElement)volGrid.Children[1], 1);
 
         Grid syncRow = Columns(2);
@@ -1370,12 +1490,18 @@ public sealed partial class StudioWindow
             ("hevc", "H.265 / HEVC · 同画质体积再小 35%+")
         }, selected: 0, parent: encRow);
 
+        int defaultQualityIndex = appSettings.DefaultQualityPreset switch
+        {
+            "high" => 0,
+            "compact" => 2,
+            _ => 1
+        };
         Choice("quality", "画质档位（画质优先模式生效）", new[]
         {
             ("high", "高画质（几乎肉眼无损）"),
             ("balanced", "均衡推荐（画质与体积最佳平衡）"),
             ("compact", "极致压缩（体积最小，适合快速传输）")
-        }, selected: 1, parent: encRow);
+        }, selected: defaultQualityIndex, parent: encRow);
         Grid.SetColumn((FrameworkElement)encRow.Children[1], 1);
 
         // Target Size MB control + quick preset chips
@@ -1436,7 +1562,9 @@ public sealed partial class StudioWindow
         ArrangeResponsiveColumns(scaleRow, 3);
 
         StackPanel extra = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16.0 };
-        Check("muteAudio", "移除音频以进一步缩小体积", false, extra);
+        CheckBox muteComp = Check("muteAudio", "移除音频以进一步缩小体积", false, extra);
+        muteComp.Checked += (_, _) => UpdateCompressSizeEstimate();
+        muteComp.Unchecked += (_, _) => UpdateCompressSizeEstimate();
         settings.Children.Add(extra);
         UpdateCompressSizeEstimate();
     }
@@ -1444,15 +1572,32 @@ public sealed partial class StudioWindow
     private void UpdateCompressSizeEstimate()
     {
         if (compressEstimateLabel == null) return;
+        string container = values.TryGetValue("container", out Func<object>? getCont) ? getCont().ToString() ?? "mp4" : "mp4";
+        if (container == "gif")
+        {
+            compressEstimateLabel.Text = "当前为 GIF 动图导出模式，体积由画幅宽度与帧率决定。";
+            return;
+        }
+        string mode = values.TryGetValue("compressMode", out Func<object>? getMode) ? getMode().ToString() ?? "quality" : "quality";
+        if (mode != "target_size")
+        {
+            compressEstimateLabel.Text = "当前为智能画质优先模式（CRF / GPU CQ），按画质档位自适应分配码率。";
+            return;
+        }
         if (inputs.Count == 0 || !probedMediaCache.TryGetValue(inputs[0], out MediaInfo? info) || info.DurationSeconds <= 0.1)
         {
             compressEstimateLabel.Text = "添加视频后自动计算目标码率与压缩比预估。";
             return;
         }
+        bool muteAudio = values.TryGetValue("muteAudio", out Func<object>? getMute) && getMute() is bool m && m;
         double targetMb = values.TryGetValue("targetSizeMb", out Func<object>? getMb) && getMb() is double d ? d : 25.0;
-        double estKbps = Math.Max(120, Math.Floor((targetMb * 1024.0 * 1024.0 * 8.0 * 0.93 / info.DurationSeconds - 128000.0) / 1000.0));
+        double totalKbps = targetMb * 1024.0 * 1024.0 * 8.0 * 0.93 / info.DurationSeconds / 1000.0;
+        int audioKbps = muteAudio || !info.HasAudio ? 0 : (totalKbps < 320.0 ? 64 : 128);
+        double estKbps = Math.Max(150, Math.Floor(totalKbps - audioKbps));
         string ratio = info.FileSizeBytes > 0
-            ? $"（原文件 {MediaInfo.FormatBytes(info.FileSizeBytes)} → 预计缩减至 {Math.Min(100, targetMb * 1024 * 1024 * 100.0 / info.FileSizeBytes):0.0}%）"
+            ? (targetMb * 1024.0 * 1024.0 < info.FileSizeBytes
+                ? $"（原文件 {MediaInfo.FormatBytes(info.FileSizeBytes)} → 预计缩减至 {targetMb * 1024.0 * 1024.0 * 100.0 / info.FileSizeBytes:0.0}%）"
+                : $"（原文件 {MediaInfo.FormatBytes(info.FileSizeBytes)}，已小于目标上限）")
             : "";
         compressEstimateLabel.Text = $"目标体积 {targetMb:0.#} MB 对应视频码率约 {estKbps:0} kbps {ratio}";
     }
@@ -1487,7 +1632,7 @@ public sealed partial class StudioWindow
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            string sizeBadge = File.Exists(inputs[i]) ? $"  ({MediaInfo.FormatBytes(new FileInfo(inputs[i]).Length)})" : "";
+            string sizeBadge = TryFormatFileSizeBadge(inputs[i]);
             TextBlock name = Text($"{i + 1}.  {Path.GetFileName(inputs[i])}{sizeBadge}", 13.0);
             ToolTipService.SetToolTip(name, inputs[i]);
             row.Children.Add(name);
@@ -1500,7 +1645,9 @@ public sealed partial class StudioWindow
                     if (selectedMergePreviewIndex == index) selectedMergePreviewIndex = index - 1;
                     else if (selectedMergePreviewIndex == index - 1) selectedMergePreviewIndex = index;
                     (inputs[index - 1], inputs[index]) = (inputs[index], inputs[index - 1]);
+                    RefreshAutoOutputPath();
                     RenderFiles();
+                    UpdateStart();
                 });
                 up.IsEnabled = i > 0;
                 Button down = MakeMiniBtn("↓", "下移", () =>
@@ -1508,7 +1655,9 @@ public sealed partial class StudioWindow
                     if (selectedMergePreviewIndex == index) selectedMergePreviewIndex = index + 1;
                     else if (selectedMergePreviewIndex == index + 1) selectedMergePreviewIndex = index;
                     (inputs[index + 1], inputs[index]) = (inputs[index], inputs[index + 1]);
+                    RefreshAutoOutputPath();
                     RenderFiles();
+                    UpdateStart();
                 });
                 down.IsEnabled = i < inputs.Count - 1;
                 buttons.Children.Add(up);
@@ -1526,6 +1675,7 @@ public sealed partial class StudioWindow
                 RefreshAutoOutputPath();
                 RenderFiles();
                 UpdateStart();
+                UpdateCompressSizeEstimate();
             }));
             Grid.SetColumn(buttons, 1);
             row.Children.Add(buttons);
@@ -1562,7 +1712,8 @@ public sealed partial class StudioWindow
         }
         else if (UsesVideoPreview())
         {
-            if (inputs.Count > 0 && !IsAudioPath(inputs[0]))
+            bool canPreview = inputs.Count > 0 && (!IsAudioPath(inputs[0]) || operation == "trim");
+            if (canPreview)
             {
                 if (previewPlayer == null || !string.Equals(previewSourcePath, inputs[0], StringComparison.OrdinalIgnoreCase))
                 {
@@ -1575,6 +1726,20 @@ public sealed partial class StudioWindow
             }
         }
         RefreshAudioWaveforms();
+        if (operation == "compress") UpdateCompressSizeEstimate();
+    }
+
+    private static string TryFormatFileSizeBadge(string path)
+    {
+        try
+        {
+            FileInfo fi = new FileInfo(path);
+            return fi.Exists ? $"  ({MediaInfo.FormatBytes(fi.Length)})" : "";
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private void Choice(
@@ -1593,15 +1758,25 @@ public sealed partial class StudioWindow
         };
         foreach (var choice in choices) box.Items.Add(choice.Label);
         box.SelectedIndex = Math.Clamp(selected, 0, choices.Length - 1);
-        values[key] = () => numeric
-            ? int.Parse(choices[box.SelectedIndex].Value, CultureInfo.InvariantCulture)
-            : choices[box.SelectedIndex].Value;
+        values[key] = () =>
+        {
+            int idx = Math.Clamp(box.SelectedIndex, 0, choices.Length - 1);
+            return numeric
+                ? int.Parse(choices[idx].Value, CultureInfo.InvariantCulture)
+                : choices[idx].Value;
+        };
         box.SelectionChanged += (_, _) =>
         {
-            if (key is ("format" or "denoiseFormat" or "container" or "imageFormat"))
+            if (key is ("format" or "denoiseFormat" or "container" or "imageFormat" or "trimMode" or "mergeMode"))
             {
-                userPickedOutputManually = false;
-                RefreshAutoOutputPath();
+                if (userPickedOutputManually && !string.IsNullOrWhiteSpace(output))
+                {
+                    output = Path.ChangeExtension(output, CurrentExtension());
+                }
+                else
+                {
+                    RefreshAutoOutputPath();
+                }
                 UpdateStart();
             }
             onChanged?.Invoke();
@@ -1622,11 +1797,13 @@ public sealed partial class StudioWindow
         {
             trimStartBox = box;
             box.TextChanged += (_, _) => OnTrimInputChanged(isStart: true);
+            box.LostFocus += (_, _) => SyncTrimBoxes();
         }
         else if (key == "end")
         {
             trimEndBox = box;
             box.TextChanged += (_, _) => OnTrimInputChanged(isStart: false);
+            box.LostFocus += (_, _) => SyncTrimBoxes();
         }
         (parent ?? settings).Children.Add(box);
     }
@@ -1699,6 +1876,8 @@ public sealed partial class StudioWindow
     {
         int columns = requestedColumns > 1 && grid.ActualWidth > 0 && grid.ActualWidth < 600.0 ? 1 : requestedColumns;
         int rows = Math.Max(1, (grid.Children.Count + columns - 1) / columns);
+        if (grid.Tag is ValueTuple<int, int> prev && prev.Item1 == columns && prev.Item2 == rows) return;
+        grid.Tag = (columns, rows);
         grid.ColumnDefinitions.Clear();
         grid.RowDefinitions.Clear();
         for (int c = 0; c < columns; c++)

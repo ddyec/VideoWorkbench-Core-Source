@@ -82,6 +82,7 @@ internal sealed class AudioWaveformView : Grid
         Children.Add(footerText);
 
         SizeChanged += (_, _) => Redraw();
+        plot.SizeChanged += (_, _) => Redraw();
         ActualThemeChanged += (_, _) => ApplyThemeBrushes();
     }
 
@@ -157,25 +158,38 @@ internal sealed class AudioWaveformView : Grid
         double amplitude = Math.Max(2.0, center - 4.0);
 
         PointCollection points = new PointCollection();
-        for (int index = 0; index < samples.Length; index++)
+        if (samples.Length == 1)
         {
-            double x = samples.Length == 1 ? 0.0 : (double)index / (samples.Length - 1) * width;
-            double y = center - Math.Clamp(samples[index] / amplitudeScale, 0.0f, 1.0f) * amplitude;
-            points.Add(new Point(x, y));
+            double dy = Math.Clamp(samples[0] / amplitudeScale, 0.0f, 1.0f) * amplitude;
+            points.Add(new Point(0.0, center - dy));
+            points.Add(new Point(width, center - dy));
+            points.Add(new Point(width, center + dy));
+            points.Add(new Point(0.0, center + dy));
+            points.Add(new Point(0.0, center - dy));
         }
-        for (int index = samples.Length - 1; index >= 0; index--)
+        else
         {
-            double x = samples.Length == 1 ? 0.0 : (double)index / (samples.Length - 1) * width;
-            double y = center + Math.Clamp(samples[index] / amplitudeScale, 0.0f, 1.0f) * amplitude;
-            points.Add(new Point(x, y));
+            for (int index = 0; index < samples.Length; index++)
+            {
+                double x = (double)index / (samples.Length - 1) * width;
+                double y = center - Math.Clamp(samples[index] / amplitudeScale, 0.0f, 1.0f) * amplitude;
+                points.Add(new Point(x, y));
+            }
+            for (int index = samples.Length - 1; index >= 0; index--)
+            {
+                double x = (double)index / (samples.Length - 1) * width;
+                double y = center + Math.Clamp(samples[index] / amplitudeScale, 0.0f, 1.0f) * amplitude;
+                points.Add(new Point(x, y));
+            }
+            if (points.Count > 0) points.Add(points[0]);
         }
-        if (points.Count > 0) points.Add(points[0]);
         waveform.Points = points;
     }
 
     private static string FormatTime(double seconds)
     {
-        TimeSpan value = TimeSpan.FromSeconds(Math.Max(0.0, seconds));
+        if (!double.IsFinite(seconds) || seconds < 0.0) seconds = 0.0;
+        TimeSpan value = TimeSpan.FromSeconds(seconds);
         return value.TotalHours >= 1.0
             ? $"{(int)value.TotalHours:00}:{value.Minutes:00}:{value.Seconds:00}"
             : $"{value.Minutes:00}:{value.Seconds:00}";

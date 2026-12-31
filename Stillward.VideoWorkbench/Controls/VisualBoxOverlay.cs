@@ -55,6 +55,7 @@ internal sealed class VisualBoxOverlay : Canvas
     private int sourceWidth;
     private int sourceHeight;
     private double? lockedAspectRatio;
+    private bool evenDimensionsOnly;
 
     private uint? activePointerId;
     private string? activeBoxId;
@@ -76,6 +77,12 @@ internal sealed class VisualBoxOverlay : Canvas
     {
         get => lockedAspectRatio;
         set => lockedAspectRatio = value;
+    }
+
+    public bool EvenDimensionsOnly
+    {
+        get => evenDimensionsOnly;
+        set => evenDimensionsOnly = value;
     }
 
     public bool IsDragging => activePointerId.HasValue;
@@ -109,6 +116,10 @@ internal sealed class VisualBoxOverlay : Canvas
 
     public void Clear()
     {
+        activePointerId = null;
+        activeBoxId = null;
+        dragMode = DragMode.None;
+        dragStartBox = null;
         boxes.Clear();
         visuals.Clear();
         Children.Clear();
@@ -144,6 +155,7 @@ internal sealed class VisualBoxOverlay : Canvas
             rect.PointerMoved += (_, e) => ContinueDrag(e);
             rect.PointerReleased += (_, e) => EndDrag(rect, e);
             rect.PointerCanceled += (_, e) => EndDrag(rect, e);
+            rect.PointerCaptureLost += (_, e) => EndDrag(rect, e);
             Children.Add(rect);
 
             TextBlock badgeText = new TextBlock
@@ -226,6 +238,7 @@ internal sealed class VisualBoxOverlay : Canvas
         handle.PointerMoved += (_, e) => ContinueDrag(e);
         handle.PointerReleased += (_, e) => EndDrag(handle, e);
         handle.PointerCanceled += (_, e) => EndDrag(handle, e);
+        handle.PointerCaptureLost += (_, e) => EndDrag(handle, e);
         return handle;
     }
 
@@ -259,62 +272,97 @@ internal sealed class VisualBoxOverlay : Canvas
         int dy = (int)Math.Round((current.Y - dragStartCanvasPoint.Y) / scale);
 
         const int minSize = 16;
-        int x = dragStartBox.X;
-        int y = dragStartBox.Y;
-        int w = dragStartBox.Width;
-        int h = dragStartBox.Height;
+        if (sourceWidth <= 0 || sourceHeight <= 0) return;
+
+        int startX = Math.Clamp(dragStartBox.X, 0, Math.Max(0, sourceWidth - 1));
+        int startY = Math.Clamp(dragStartBox.Y, 0, Math.Max(0, sourceHeight - 1));
+        int startW = Math.Clamp(dragStartBox.Width, 1, Math.Max(1, sourceWidth - startX));
+        int startH = Math.Clamp(dragStartBox.Height, 1, Math.Max(1, sourceHeight - startY));
+
+        int x = startX;
+        int y = startY;
+        int w = startW;
+        int h = startH;
 
         switch (dragMode)
         {
             case DragMode.Move:
-                x = Math.Clamp(dragStartBox.X + dx, 0, Math.Max(0, sourceWidth - w));
-                y = Math.Clamp(dragStartBox.Y + dy, 0, Math.Max(0, sourceHeight - h));
+                x = Math.Clamp(startX + dx, 0, Math.Max(0, sourceWidth - w));
+                y = Math.Clamp(startY + dy, 0, Math.Max(0, sourceHeight - h));
                 break;
 
             case DragMode.BottomRight:
-                w = Math.Clamp(dragStartBox.Width + dx, minSize, sourceWidth - x);
-                h = Math.Clamp(dragStartBox.Height + dy, minSize, sourceHeight - y);
-                ApplyAspectLock(ref w, ref h, sourceWidth - x, sourceHeight - y);
+            {
+                int maxW = Math.Max(1, sourceWidth - x);
+                int maxH = Math.Max(1, sourceHeight - y);
+                int effMinW = Math.Min(minSize, maxW);
+                int effMinH = Math.Min(minSize, maxH);
+                w = Math.Clamp(startW + dx, effMinW, maxW);
+                h = Math.Clamp(startH + dy, effMinH, maxH);
+                ApplyAspectLock(ref w, ref h, maxW, maxH, dx, dy);
                 break;
+            }
 
             case DragMode.TopLeft:
-                int right = dragStartBox.X + dragStartBox.Width;
-                int bottom = dragStartBox.Y + dragStartBox.Height;
-                x = Math.Clamp(dragStartBox.X + dx, 0, right - minSize);
-                y = Math.Clamp(dragStartBox.Y + dy, 0, bottom - minSize);
-                w = right - x;
-                h = bottom - y;
+            {
+                int right = Math.Clamp(startX + startW, 1, sourceWidth);
+                int bottom = Math.Clamp(startY + startH, 1, sourceHeight);
+                int effMinW = Math.Min(minSize, right);
+                int effMinH = Math.Min(minSize, bottom);
+                x = Math.Clamp(startX + dx, 0, Math.Max(0, right - effMinW));
+                y = Math.Clamp(startY + dy, 0, Math.Max(0, bottom - effMinH));
+                w = Math.Max(1, right - x);
+                h = Math.Max(1, bottom - y);
                 if (lockedAspectRatio.HasValue)
                 {
-                    ApplyAspectLock(ref w, ref h, right, bottom);
-                    x = right - w;
-                    y = bottom - h;
+                    ApplyAspectLock(ref w, ref h, right, bottom, -dx, -dy);
+                    x = Math.Max(0, right - w);
+                    y = Math.Max(0, bottom - h);
                 }
                 break;
+            }
 
             case DragMode.TopRight:
-                int bottomTR = dragStartBox.Y + dragStartBox.Height;
-                w = Math.Clamp(dragStartBox.Width + dx, minSize, sourceWidth - x);
-                y = Math.Clamp(dragStartBox.Y + dy, 0, bottomTR - minSize);
-                h = bottomTR - y;
+            {
+                int bottomTR = Math.Clamp(startY + startH, 1, sourceHeight);
+                int maxW = Math.Max(1, sourceWidth - x);
+                int effMinW = Math.Min(minSize, maxW);
+                int effMinH = Math.Min(minSize, bottomTR);
+                w = Math.Clamp(startW + dx, effMinW, maxW);
+                y = Math.Clamp(startY + dy, 0, Math.Max(0, bottomTR - effMinH));
+                h = Math.Max(1, bottomTR - y);
                 if (lockedAspectRatio.HasValue)
                 {
-                    ApplyAspectLock(ref w, ref h, sourceWidth - x, bottomTR);
-                    y = bottomTR - h;
+                    ApplyAspectLock(ref w, ref h, maxW, bottomTR, dx, -dy);
+                    y = Math.Max(0, bottomTR - h);
                 }
                 break;
+            }
 
             case DragMode.BottomLeft:
-                int rightBL = dragStartBox.X + dragStartBox.Width;
-                x = Math.Clamp(dragStartBox.X + dx, 0, rightBL - minSize);
-                w = rightBL - x;
-                h = Math.Clamp(dragStartBox.Height + dy, minSize, sourceHeight - y);
+            {
+                int rightBL = Math.Clamp(startX + startW, 1, sourceWidth);
+                int maxH = Math.Max(1, sourceHeight - y);
+                int effMinW = Math.Min(minSize, rightBL);
+                int effMinH = Math.Min(minSize, maxH);
+                x = Math.Clamp(startX + dx, 0, Math.Max(0, rightBL - effMinW));
+                w = Math.Max(1, rightBL - x);
+                h = Math.Clamp(startH + dy, effMinH, maxH);
                 if (lockedAspectRatio.HasValue)
                 {
-                    ApplyAspectLock(ref w, ref h, rightBL, sourceHeight - y);
-                    x = rightBL - w;
+                    ApplyAspectLock(ref w, ref h, rightBL, maxH, -dx, dy);
+                    x = Math.Max(0, rightBL - w);
                 }
                 break;
+            }
+        }
+
+        if (evenDimensionsOnly)
+        {
+            w = Math.Max(2, (w / 2) * 2);
+            h = Math.Max(2, (h / 2) * 2);
+            if (x + w > sourceWidth) x = Math.Max(0, sourceWidth - w);
+            if (y + h > sourceHeight) y = Math.Max(0, sourceHeight - h);
         }
 
         int idx = boxes.FindIndex(b => b.Id == activeBoxId);
@@ -344,16 +392,28 @@ internal sealed class VisualBoxOverlay : Canvas
         }
     }
 
-    private void ApplyAspectLock(ref int w, ref int h, int maxW, int maxH)
+    private void ApplyAspectLock(ref int w, ref int h, int maxW, int maxH, int dx, int dy)
     {
         if (!lockedAspectRatio.HasValue || lockedAspectRatio.Value <= 0.01) return;
         double ar = lockedAspectRatio.Value;
-        int desiredH = Math.Max(16, (int)Math.Round(w / ar));
-        if (desiredH > maxH)
+        int safeMaxW = Math.Max(1, maxW);
+        int safeMaxH = Math.Max(1, maxH);
+        int minH = Math.Min(16, safeMaxH);
+        int minW = Math.Min(16, safeMaxW);
+
+        if (Math.Abs(dy) > Math.Abs(dx))
         {
-            desiredH = maxH;
-            w = Math.Clamp((int)Math.Round(desiredH * ar), 16, maxW);
+            int desiredW = Math.Clamp((int)Math.Round(h * ar), minW, safeMaxW);
+            int desiredH = Math.Clamp((int)Math.Round(desiredW / ar), minH, safeMaxH);
+            w = desiredW;
+            h = desiredH;
         }
-        h = desiredH;
+        else
+        {
+            int desiredH = Math.Clamp((int)Math.Round(w / ar), minH, safeMaxH);
+            int desiredW = Math.Clamp((int)Math.Round(desiredH * ar), minW, safeMaxW);
+            w = desiredW;
+            h = desiredH;
+        }
     }
 }

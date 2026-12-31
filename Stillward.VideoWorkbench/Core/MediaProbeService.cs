@@ -209,7 +209,14 @@ public static partial class MediaProbeService
         psi.ArgumentList.Add(fullPath);
 
         using Process process = new Process { StartInfo = psi };
-        process.Start();
+        if (!process.Start())
+        {
+            return new MediaInfo(fullPath, 0, 0, 0, 0, "", "", 0, 0, 0, fileSize, false, false, 0, Path.GetExtension(fullPath).TrimStart('.'));
+        }
+        using CancellationTokenRegistration reg = token.Register(() =>
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+        });
         string stderr = await process.StandardError.ReadToEndAsync(token).ConfigureAwait(false);
         await process.WaitForExitAsync(token).ConfigureAwait(false);
 
@@ -237,8 +244,15 @@ public static partial class MediaProbeService
             double.TryParse(fpsMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out fps);
         }
 
+        int rotation = 0;
+        Match rotMatch = DisplayMatrixRotationRegex().Match(stderr);
+        if (rotMatch.Success && double.TryParse(rotMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double rDeg))
+        {
+            rotation = (int)Math.Round(rDeg);
+        }
+
         long bitrate = duration > 0 ? (long)(fileSize * 8.0 / duration) : 0;
-        return new MediaInfo(fullPath, duration, width, height, fps, hasVideo ? "video" : "", hasAudio ? "audio" : "", hasAudio ? 2 : 0, 48000, bitrate, fileSize, hasVideo, hasAudio, 0, Path.GetExtension(fullPath).TrimStart('.'));
+        return new MediaInfo(fullPath, duration, width, height, fps, hasVideo ? "video" : "", hasAudio ? "audio" : "", hasAudio ? 2 : 0, 48000, bitrate, fileSize, hasVideo, hasAudio, rotation, Path.GetExtension(fullPath).TrimStart('.'));
     }
 
     private static double ParseFrameRate(JsonElement stream, string propName)
@@ -270,14 +284,24 @@ public static partial class MediaProbeService
         {
             foreach (JsonElement item in sideData.EnumerateArray())
             {
-                if (item.TryGetProperty("rotation", out JsonElement r) && r.TryGetInt32(out int sideDeg))
+                if (item.TryGetProperty("rotation", out JsonElement r))
                 {
-                    return sideDeg;
+                    if (r.ValueKind == JsonValueKind.Number && r.TryGetDouble(out double sideDeg) && double.IsFinite(sideDeg))
+                    {
+                        return (int)Math.Round(sideDeg);
+                    }
+                    if (r.ValueKind == JsonValueKind.String && double.TryParse(r.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double strDeg) && double.IsFinite(strDeg))
+                    {
+                        return (int)Math.Round(strDeg);
+                    }
                 }
             }
         }
         return 0;
     }
+
+    [GeneratedRegex(@"displaymatrix:\s*rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees", RegexOptions.IgnoreCase)]
+    private static partial Regex DisplayMatrixRotationRegex();
 
     [GeneratedRegex(@"Duration:\s*(\d{2}:\d{2}:\d{2}\.\d+)")]
     private static partial Regex DurationRegex();
