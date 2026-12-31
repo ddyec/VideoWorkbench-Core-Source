@@ -283,11 +283,11 @@ public sealed partial class StudioWindow
     {
         Choice("trimMode", "剪辑模式", new[]
         {
-            ("copy", "⚡ 极速无损剪切 · 不重编码秒出（关键帧对齐）"),
-            ("accurate", "🎯 精确帧级剪辑 · 支持 GPU 加速重编码"),
-            ("cut_middle", "✂ 删去中间选区 · 保留前后两段并自动拼接"),
-            ("multi_split", "📂 多段分别导出 · 将下方片段列表拆分为多个文件"),
-            ("multi_concat", "🎬 多段精华拼接 · 将下方片段列表合成为一个视频")
+            ("copy", "极速无损剪切 · 不重编码秒出（关键帧对齐）"),
+            ("accurate", "精确帧级剪辑 · 支持 GPU 加速重编码"),
+            ("cut_middle", "删去中间选区 · 保留前后两段并自动拼接"),
+            ("multi_split", "多段分别导出 · 将下方片段列表拆分为多个文件"),
+            ("multi_concat", "多段精华拼接 · 将下方片段列表合成为一个视频")
         }, selected: 0);
 
         Times("10");
@@ -387,8 +387,8 @@ public sealed partial class StudioWindow
     {
         Choice("mergeMode", "合并引擎", new[]
         {
-            ("reencode", "🎯 智能兼容合并 · 自动统一分辨率/帧率/补齐无音轨"),
-            ("fast_copy", "⚡ 极速无损合并 · 不重编码秒拼（需同编码与同分辨率素材）")
+            ("reencode", "智能兼容合并 · 自动统一分辨率/帧率/补齐无音轨"),
+            ("fast_copy", "极速无损合并 · 不重编码秒拼（需同编码与同分辨率素材）")
         }, selected: 0);
 
         Grid row1 = Columns(2);
@@ -414,7 +414,7 @@ public sealed partial class StudioWindow
         Choice("fitMode", "画面比例适配方式", new[]
         {
             ("pad", "黑边等比缩放（保留完整画面）"),
-            ("blur_pad", "✨ 模糊背景填充（竖屏转横屏神器）"),
+            ("blur_pad", "模糊背景填充（竖屏转横屏）"),
             ("crop", "居中裁切铺满（无黑边）")
         }, selected: 0, parent: row2);
 
@@ -1115,7 +1115,7 @@ public sealed partial class StudioWindow
         {
             ("blur", "高斯/盒式模糊（平滑柔化隐私区域）"),
             ("mosaic", "马赛克像素打码（经典方块打码）"),
-            ("delogo", "✨ 智能去台标（周围像素插值消除水印）"),
+            ("delogo", "智能去台标（周围像素插值消除水印）"),
             ("cover", "纯色矩形遮盖（完全覆盖黑框）")
         };
         foreach (var m in modes) modeCombo.Items.Add(m.Label);
@@ -1180,9 +1180,9 @@ public sealed partial class StudioWindow
         Grid topRow = Columns(2);
         Choice("snapshotMode", "截取模式", new[]
         {
-            ("single", "📷 单帧高清封面（截取指定时间点）"),
-            ("contact_sheet", "🎞 缩略图总览墙（自动等距拼图 Contact Sheet）"),
-            ("interval", "⏱ 等间隔批量抽帧（输出多张序列图片）")
+            ("single", "单帧高清封面（截取指定时间点）"),
+            ("contact_sheet", "缩略图总览墙（自动等距拼图 Contact Sheet）"),
+            ("interval", "等间隔批量抽帧（输出多张序列图片）")
         }, selected: 0, parent: topRow);
 
         Choice("imageFormat", "图片格式", new[]
@@ -1236,7 +1236,7 @@ public sealed partial class StudioWindow
         Grid row = Columns(2);
         Choice("format", "音频格式", new[]
         {
-            ("copy", "⚡ 原始音轨无损直出（不重编码秒出）"),
+            ("copy", "原始音轨无损直出（不重编码秒出）"),
             ("m4a", "M4A (AAC) · 通用高质量"),
             ("mp3", "MP3 · 广泛兼容"),
             ("wav", "WAV · 无损未压缩"),
@@ -1267,9 +1267,9 @@ public sealed partial class StudioWindow
     {
         Choice("mode", "音轨处理模式", new[]
         {
-            ("replace", "🔄 完全替换原视频音轨（画面无损直通）"),
-            ("mix", "🎚 保留原声并混入 BGM 背景音乐"),
-            ("mute", "🔇 一键移除视频音轨（快速静音）")
+            ("replace", "完全替换原视频音轨（画面无损直通）"),
+            ("mix", "保留原声并混入 BGM 背景音乐"),
+            ("mute", "一键移除视频音轨（快速静音）")
         }, selected: 0, onChanged: UpdateStart);
 
         Grid volGrid = Columns(2);
@@ -1312,9 +1312,9 @@ public sealed partial class StudioWindow
         bool rnnoiseReady = ToolLocator.IsRnnoiseAvailable(out _);
         Choice("denoiseEngine", "降噪引擎", new[]
         {
-            ("auto", rnnoiseReady ? "✨ 自动推荐（当前优先 RNNoise AI 模型）" : "✨ 自动推荐（内置 FFmpeg 频谱降噪，开箱即用）"),
-            ("fft", "🎛 FFmpeg 频谱降噪 + 人声增强链（支持响度标准化）"),
-            ("rnnoise", rnnoiseReady ? "🧠 本地 RNNoise 神经网络降噪" : "🧠 本地 RNNoise（需先安装 tools\\rnnoise）")
+            ("auto", rnnoiseReady ? "自动推荐（当前优先 RNNoise AI 模型）" : "自动推荐（内置 FFmpeg 频谱降噪，开箱即用）"),
+            ("fft", "FFmpeg 频谱降噪 + 人声增强链（支持响度标准化）"),
+            ("rnnoise", rnnoiseReady ? "本地 RNNoise 神经网络降噪" : "本地 RNNoise（需先安装 tools\\rnnoise）")
         }, selected: 0);
 
         Grid row = Columns(2);
@@ -1349,8 +1349,8 @@ public sealed partial class StudioWindow
         Grid topRow = Columns(2);
         Choice("compressMode", "压缩策略", new[]
         {
-            ("quality", "🎯 智能画质优先（CRF / GPU CQ 模式）"),
-            ("target_size", "📦 指定目标文件体积（精准压到指定 MB）")
+            ("quality", "智能画质优先（CRF / GPU CQ 模式）"),
+            ("target_size", "指定目标文件体积（精准压到指定 MB）")
         }, selected: 0, parent: topRow, onChanged: UpdateCompressSizeEstimate);
 
         Choice("container", "输出容器格式", new[]
@@ -1359,7 +1359,7 @@ public sealed partial class StudioWindow
             ("mkv", "MKV · 通用高清封装"),
             ("mov", "MOV · Apple / 剪辑软件友好"),
             ("webm", "WebM (VP9) · 网页轻量视频"),
-            ("gif", "🎞 高清 GIF 动图（两步法调色板）")
+            ("gif", "高清 GIF 动图（两步法调色板）")
         }, selected: 0, parent: topRow, onChanged: UpdateCompressSizeEstimate);
         Grid.SetColumn((FrameworkElement)topRow.Children[1], 1);
 
@@ -1454,7 +1454,7 @@ public sealed partial class StudioWindow
         string ratio = info.FileSizeBytes > 0
             ? $"（原文件 {MediaInfo.FormatBytes(info.FileSizeBytes)} → 预计缩减至 {Math.Min(100, targetMb * 1024 * 1024 * 100.0 / info.FileSizeBytes):0.0}%）"
             : "";
-        compressEstimateLabel.Text = $"📐 目标体积 {targetMb:0.#} MB 对应视频码率约 {estKbps:0} kbps {ratio}";
+        compressEstimateLabel.Text = $"目标体积 {targetMb:0.#} MB 对应视频码率约 {estKbps:0} kbps {ratio}";
     }
 
     // ==================== SHARED UI BUILDERS ====================
@@ -1537,7 +1537,7 @@ public sealed partial class StudioWindow
             Grid secRow = new Grid { ColumnSpacing = 8.0 };
             secRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             secRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            secRow.Children.Add(Text("🎵 替换 / 背景音轨：" + Path.GetFileName(secondary), 13.0, semibold: true));
+            secRow.Children.Add(Text("替换 / 背景音轨：" + Path.GetFileName(secondary), 13.0, semibold: true));
             Button clearSec = MakeMiniBtn("移除音轨", "清除替换音轨", () =>
             {
                 secondary = "";

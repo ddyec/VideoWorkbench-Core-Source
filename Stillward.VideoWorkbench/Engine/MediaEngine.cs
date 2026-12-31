@@ -187,7 +187,7 @@ public sealed class MediaEngine
         string outputDir = Path.GetDirectoryName(outputFull) ?? AppContext.BaseDirectory;
         Directory.CreateDirectory(outputDir);
         string ext = Path.GetExtension(outputFull);
-        string tempOutput = Path.Combine(outputDir, $".stillward-{Guid.NewGuid():N}{ext}");
+        string tempOutput = Path.Combine(outputDir, $"stillward-tmp-{Guid.NewGuid():N}{ext}");
         temps.Add(tempOutput);
 
         BuiltFfmpegPlan plan = FfmpegCommandBuilder.Build(request, planOutputPath(outputFull, tempOutput, request), probedInputs, encoder, temps);
@@ -302,7 +302,7 @@ public sealed class MediaEngine
             TrimSegmentItem seg = segments[i];
             string safeLabel = string.IsNullOrWhiteSpace(seg.Label) ? $"part{i + 1:00}" : OutputPathHelper.SanitizeFileName(seg.Label);
             string segOut = Path.Combine(dir, $"{stem}-{i + 1:00}-{safeLabel}{ext}");
-            string tmpOut = Path.Combine(dir, $".stillward-seg-{Guid.NewGuid():N}{ext}");
+            string tmpOut = Path.Combine(dir, $"stillward-seg-{Guid.NewGuid():N}{ext}");
             temps.Add(tmpOut);
 
             Dictionary<string, object> segOpts = new Dictionary<string, object>
@@ -549,7 +549,7 @@ public sealed class MediaEngine
         string id = Guid.NewGuid().ToString("N");
         string pcm = Path.Combine(Path.GetTempPath(), $"stillward-{id}-source.pcm");
         string cleaned = Path.Combine(Path.GetTempPath(), $"stillward-{id}-clean.pcm");
-        string encoded = Path.Combine(Path.GetDirectoryName(output) ?? AppContext.BaseDirectory, $".stillward-{id}{extension}");
+        string encoded = Path.Combine(Path.GetDirectoryName(output) ?? AppContext.BaseDirectory, $"stillward-tmp-{id}{extension}");
         temps.AddRange(new[] { pcm, cleaned, encoded });
 
         string ffmpeg = ToolLocator.FindFfmpeg();

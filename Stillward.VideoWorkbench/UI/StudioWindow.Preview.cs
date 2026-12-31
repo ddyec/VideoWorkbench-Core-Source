@@ -222,10 +222,10 @@ public sealed partial class StudioWindow
         StackPanel quickControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4.0 };
         Button back1 = MakeMiniBtn("-1s", "后退 1 秒 (←)", () => NudgePreviewPosition(-1.0));
         Button back01 = MakeMiniBtn("-0.1s", "微调后退 0.1 秒 (Shift+←)", () => NudgePreviewPosition(-0.1));
-        Button playPause = MakeMiniBtn("⏯", "播放 / 暂停 (Space)", TogglePreviewPlayback);
+        Button playPause = MakeMiniBtn("播放/暂停", "播放 / 暂停 (Space)", TogglePreviewPlayback);
         Button fwd01 = MakeMiniBtn("+0.1s", "微调前进 0.1 秒 (Shift+→)", () => NudgePreviewPosition(0.1));
         Button fwd1 = MakeMiniBtn("+1s", "前进 1 秒 (→)", () => NudgePreviewPosition(1.0));
-        Button snapBtn = MakeMiniBtn("📷 截当前帧", "立即截取当前画面为高清 PNG 并打开所在目录", () => QuickCaptureCurrentFrame());
+        Button snapBtn = MakeMiniBtn("截当前帧", "立即截取当前画面为高清 PNG 并打开所在目录", () => QuickCaptureCurrentFrame());
         quickControls.Children.Add(back1);
         quickControls.Children.Add(back01);
         quickControls.Children.Add(playPause);

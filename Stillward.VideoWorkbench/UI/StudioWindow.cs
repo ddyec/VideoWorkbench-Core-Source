@@ -138,14 +138,6 @@ public sealed partial class StudioWindow : Window
         IsHitTestVisible = false
     };
 
-    private readonly TextBlock titleHardwarePill = new TextBlock
-    {
-        Text = "正在探测硬件加速…",
-        FontSize = 11.0,
-        Opacity = 0.78,
-        VerticalAlignment = VerticalAlignment.Center
-    };
-
     private readonly Grid pageViewport = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly StackPanel page = new StackPanel
     {
@@ -280,7 +272,7 @@ public sealed partial class StudioWindow : Window
         root.Drop += OnRootDropAsync;
         root.KeyDown += OnRootKeyDown;
 
-        // Custom Title Bar with hardware badge
+        // Custom Title Bar
         Grid titleBar = new Grid
         {
             Height = 42.0,
@@ -288,7 +280,6 @@ public sealed partial class StudioWindow : Window
         };
         titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         StackPanel identity = new StackPanel
         {
@@ -307,29 +298,7 @@ public sealed partial class StudioWindow : Window
             });
         }
         identity.Children.Add(Text("Stillward VideoWorkbench", 13.0, semibold: true));
-        Border verTag = new Border
-        {
-            Padding = new Thickness(6.0, 1.0, 6.0, 1.0),
-            CornerRadius = new CornerRadius(4.0),
-            Background = ThemeBrush("ControlFillColorSecondaryBrush", Color.FromArgb(255, 45, 55, 68)),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = Text("2.0 Pro", 10.5, semibold: true)
-        };
-        identity.Children.Add(verTag);
         titleBar.Children.Add(identity);
-
-        Border hwPill = new Border
-        {
-            Padding = new Thickness(10.0, 3.0, 10.0, 3.0),
-            CornerRadius = new CornerRadius(12.0),
-            BorderThickness = new Thickness(1.0),
-            BorderBrush = ThemeBrush("CardStrokeColorDefaultBrush", Color.FromArgb(255, 60, 72, 88)),
-            Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", Color.FromArgb(255, 28, 34, 42)),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = titleHardwarePill
-        };
-        Grid.SetColumn(hwPill, 2);
-        titleBar.Children.Add(hwPill);
 
         root.Children.Add(titleBar);
         base.ExtendsContentIntoTitleBar = true;
@@ -562,16 +531,6 @@ public sealed partial class StudioWindow : Window
             availableEncoders = encoders;
             DispatcherQueue.TryEnqueue(() =>
             {
-                List<VideoEncoderCapability> hw = encoders.Where(e => e.IsHardware).ToList();
-                if (hw.Count > 0)
-                {
-                    string vendors = string.Join(" / ", hw.Select(e => e.Vendor).Distinct());
-                    titleHardwarePill.Text = $"⚡ GPU 硬件加速就绪 ({vendors})";
-                }
-                else
-                {
-                    titleHardwarePill.Text = "CPU 编码模式 (libx264/x265)";
-                }
                 if (operation == "settings")
                 {
                     RefreshSettingsHardwareUi();
@@ -580,7 +539,6 @@ public sealed partial class StudioWindow : Window
         }
         catch
         {
-            DispatcherQueue.TryEnqueue(() => titleHardwarePill.Text = "本地编码引擎就绪");
         }
     }
 
@@ -1065,7 +1023,7 @@ public sealed partial class StudioWindow : Window
                 {
                     return;
                 }
-                mediaInfoBanner.Text = "📊 媒体详情： " + info.FormatCompactSummary();
+                mediaInfoBanner.Text = "媒体详情：" + info.FormatCompactSummary();
                 mediaInfoCard.Visibility = Visibility.Visible;
                 RefreshAutoOutputPath();
                 UpdateStart();

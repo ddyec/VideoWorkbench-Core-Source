@@ -326,7 +326,7 @@ public sealed partial class StudioWindow
         };
         concRow.Children.Add(concCombo);
 
-        Button rescanBtn = Action("🔄 重新探测 GPU 硬件编码器", () =>
+        Button rescanBtn = Action("重新探测 GPU 硬件编码器", () =>
         {
             if (settingsHardwareStatusText != null) settingsHardwareStatusText.Text = "正在对本机 GPU 执行真实编码探测…";
             _ = ProbeHardwareEncodersAsync(forceRefresh: true);
@@ -460,13 +460,13 @@ public sealed partial class StudioWindow
 
         List<VideoEncoderCapability> hw = availableEncoders.Where(e => e.IsHardware).ToList();
         settingsHardwareStatusText.Text = hw.Count > 0
-            ? $"✅ 已实测通过的 GPU 硬件编码器：{string.Join("、", hw.Select(e => e.DisplayName))}"
-            : "ℹ 当前设备未检测到可用的 GPU 硬件编码器，将使用高效 CPU 软件编码（libx264 / libx265）。";
+            ? $"已实测通过的 GPU 硬件编码器：{string.Join("、", hw.Select(e => e.DisplayName))}"
+            : "当前设备未检测到可用的 GPU 硬件编码器，将使用高效 CPU 软件编码（libx264 / libx265）。";
 
         List<(string Id, string Label)> options = new List<(string, string)>
         {
-            ("auto", "⚡ 自动选择最优编码器（优先实测可用的 GPU 硬件加速）"),
-            ("cpu", "🖥 强制使用 CPU 软件编码（最佳画质一致性）")
+            ("auto", "自动选择最优编码器（优先实测可用的 GPU 硬件加速）"),
+            ("cpu", "强制使用 CPU 软件编码（最佳画质一致性）")
         };
         foreach (VideoEncoderCapability cap in hw)
         {
